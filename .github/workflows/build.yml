@@ -1,4 +1,4 @@
-name: build kernel (SukiSU-Ultra + SUSFS + RCU + WLAN-CE fixed)
+name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
 
 on:
   workflow_dispatch:
@@ -77,14 +77,21 @@ jobs:
                - CONFIG_RCU_CPU_STALL_TIMEOUT  21 -> 120 (inside Kconfig range 3..300)
                - CONFIG_RCU_PANIC_ON_STALL      1 -> 0  (warn but never panic/reboot)
           
-            2) WLAN-CE IRQ affinity (kernel/irq/manage.c), fully dynamic:
-               - identify IRQs by registered name prefix "WLAN_CE"
-                 (MSI vector numbers change on every boot, names do not)
-               - pick ONE target CPU at runtime from online CPUs, skipping CPU0
-                 (home of rcu_preempt / conntrack GC), rotated by IRQ number
-                 (this kernel narrows masks to cpumask_first, so multi-CPU masks
-                  would silently collapse onto a single core)
-               - fallback to cpu_online_mask if only CPU0 is online
+            2) WLAN-CE IRQ spread (kernel/irq/manage.c), runtime and hotplug aware:
+               - identify IRQs by the registered name prefix "WLAN_CE": the ath10k
+                 snoc driver names its copy engines WLAN_CE_0 .. WLAN_CE_11.
+                 Vector numbers are re-assigned every boot, the names are not.
+               - spread: every CE vector gets its own CPU, round-robin over
+                 CPU0..CPU7, so the twelve WLAN vectors are distributed over all
+                 eight cores instead of all of them landing on CPU0
+               - why per-vector and not one wide mask: irq_do_set_affinity() in this
+                 tree narrows every mask to cpumask_first(), and an SPI can only be
+                 routed to a single target CPU anyway, so a 0-7 mask would silently
+                 collapse back onto CPU0
+               - the CPU set is re-read from cpu_online_mask every time affinity is
+                 programmed: offline cores are skipped, the rotation re-spreads over
+                 the cores that are actually online, and the cpu_online_mask
+                 fallback keeps the mask non-empty
           
             3) Root solution swapped from KernelSU-Next to SukiSU-Ultra (SukiSU-Nova):
                - setup.sh: KernelSU-Next/next `legacy` -> SukiSU-Nova `builtin`
@@ -273,56 +280,78 @@ jobs:
               anchor_helper = 'static bool __irq_can_set_affinity(struct irq_desc *desc)\n{\n'
               helper = (
                   '/*\n'
-                  ' * [gauguin RCU-stall fix] Runtime helpers. No hardcoded IRQ numbers,\n'
-                  ' * no hardcoded CPU numbers.\n'
+                  ' * [gauguin WLAN-CE spread] Runtime helpers. No hardcoded IRQ numbers, no\n'
+                  ' * hardcoded CPU numbers.\n'
                   ' *\n'
-                  ' * is_wlan_ce_irq(): identify WLAN copy-engine IRQs by registered name.\n'
-                  ' *   The closed-source WLAN driver names them "WLAN_CE_0" .. "WLAN_CE_N".\n'
-                  ' *   MSI vector numbers are re-assigned on every boot, so name matching\n'
-                  ' *   is the only reliable identifier. Shared IRQs: walk the whole chain.\n'
+                  ' * wlan_ce_index(): the WLAN driver registers its copy-engine vectors under the\n'
+                  ' *   names "WLAN_CE_0" .. "WLAN_CE_11" (ath10k snoc ce_name[]), so the number\n'
+                  ' *   behind the prefix is the CE index. Vector numbers are re-assigned on every\n'
+                  ' *   boot, the names are not: name matching is the only stable identifier.\n'
+                  ' *   Shared IRQs: walk the whole action chain. Returns -1 for non-CE IRQs.\n'
                   ' *\n'
-                  ' * wlan_ce_affinity_mask(): pick exactly ONE target CPU at runtime.\n'
-                  ' *   This kernel narrows every affinity mask to its first CPU\n'
-                  ' *   (irq_do_set_affinity: mask = cpumask_of(cpumask_first(mask))), so\n'
-                  ' *   handing over a multi-CPU mask would silently collapse to the first\n'
-                  ' *   one and pile all CE vectors onto the same core. Therefore we choose\n'
-                  ' *   a single CPU and rotate it by IRQ number across all online CPUs\n'
-                  ' *   except CPU0 (home of rcu_preempt and the conntrack GC worker).\n'
-                  ' *   Single-core fallback: use cpu_online_mask so the mask is never empty.\n'
+                  ' * wlan_ce_affinity_mask(): give every CE vector its own CPU, round-robin over\n'
+                  ' *   CPU0..CPU7, so the WLAN interrupt load is spread over all eight cores\n'
+                  ' *   instead of piling up on CPU0. Two platform facts force this shape:\n'
+                  ' *     1. irq_do_set_affinity() in this tree narrows every mask to\n'
+                  ' *        cpumask_of(cpumask_first(mask)), and\n'
+                  ' *     2. an SPI can only be routed to a single target CPU anyway,\n'
+                  ' *   so handing over one wide 0-7 mask would silently collapse back onto CPU0.\n'
+                  ' *   The spread has to come from giving different vectors different CPUs.\n'
+                  ' *\n'
+                  ' *   The CPU set is re-read from cpu_online_mask every time affinity is\n'
+                  ' *   programmed, so a core that is offline at probe time is skipped instead of\n'
+                  ' *   receiving traffic, and the rotation re-spreads over whatever is actually\n'
+                  ' *   online. The fallback keeps the mask non-empty at all times.\n'
                   ' */\n'
-                  'static bool is_wlan_ce_irq(struct irq_desc *desc)\n'
+                  '#define WLAN_CE_CPU_MAX 8\n'
+                  '\n'
+                  'static int wlan_ce_index(struct irq_desc *desc)\n'
                   '{\n'
                   '\tstruct irqaction *action;\n'
+                  '\tconst char *p;\n'
+                  '\tint idx;\n'
                   '\n'
                   '\tfor (action = desc->action; action; action = action->next) {\n'
-                  '\t\tif (action->name && !strncmp(action->name, "WLAN_CE", 7))\n'
-                  '\t\t\treturn true;\n'
+                  '\t\tif (!action->name || strncmp(action->name, "WLAN_CE", 7))\n'
+                  '\t\t\tcontinue;\n'
+                  '\t\tp = action->name + 7;\n'
+                  '\t\tif (*p == \'_\')\n'
+                  '\t\t\tp++;\n'
+                  '\t\tif (*p < \'0\' || *p > \'9\')\n'
+                  '\t\t\treturn 0;\n'
+                  '\t\tfor (idx = 0; *p >= \'0\' && *p <= \'9\'; p++)\n'
+                  '\t\t\tidx = idx * 10 + (*p - \'0\');\n'
+                  '\t\treturn idx;\n'
                   '\t}\n'
-                  '\treturn false;\n'
+                  '\treturn -1;\n'
+                  '}\n'
+                  '\n'
+                  'static bool is_wlan_ce_irq(struct irq_desc *desc)\n'
+                  '{\n'
+                  '\treturn wlan_ce_index(desc) >= 0;\n'
                   '}\n'
                   '\n'
                   'static void wlan_ce_affinity_mask(struct irq_desc *desc,\n'
                   '\t\t\t\t  struct cpumask *dst)\n'
                   '{\n'
-                  '\tunsigned int irq = irq_desc_get_irq(desc);\n'
-                  '\tunsigned int n = 0, pick;\n'
-                  '\tunsigned int cpu;\n'
+                  '\tint idx = wlan_ce_index(desc);\n'
+                  '\tunsigned int cpu, n = 0, pick;\n'
                   '\n'
                   '\tcpumask_clear(dst);\n'
                   '\n'
-                  '\t/* count usable online CPUs (everything but CPU0) */\n'
+                  '\t/* rotate only over CPU0..CPU7, whichever of them is online right now */\n'
                   '\tfor_each_online_cpu(cpu) {\n'
-                  '\t\tif (cpu != 0)\n'
+                  '\t\tif (cpu < WLAN_CE_CPU_MAX)\n'
                   '\t\t\tn++;\n'
                   '\t}\n'
                   '\tif (!n)\n'
                   '\t\tgoto fallback;\n'
                   '\n'
-                  '\t/* rotate by IRQ number so the CE vectors spread out */\n'
-                  '\tpick = irq % n;\n'
+                  '\tpick = (unsigned int)(idx < 0 ? 0 : idx) % n;\n'
+                  '\n'
                   '\tn = 0;\n'
                   '\tfor_each_online_cpu(cpu) {\n'
-                  '\t\tif (cpu == 0)\n'
+                  '\t\tif (cpu >= WLAN_CE_CPU_MAX)\n'
                   '\t\t\tcontinue;\n'
                   '\t\tif (n++ == pick) {\n'
                   '\t\t\tcpumask_set_cpu(cpu, dst);\n'
@@ -333,9 +362,6 @@ jobs:
                   'fallback:\n'
                   '\tcpumask_copy(dst, cpu_online_mask);\n'
                   '}\n'
-                  '\n'
-                  'static bool __irq_can_set_affinity(struct irq_desc *desc)\n'
-                  '{\n'
               )
           
               anchor_set = (
@@ -413,7 +439,7 @@ jobs:
                   s = s.replace(anchor_set, inject_set, 1)
                   s = s.replace(anchor_setup, inject_setup, 1)
                   open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                  print('[OK] %s: dynamic WLAN-CE affinity (name match + per-IRQ CPU rotation)' % p)
+                  print('[OK] %s: WLAN-CE spread over CPU0..CPU7 (name match + per-CE rotation)' % p)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -6099,6 +6125,9 @@ jobs:
           echo "=== manage.c ==="
           grep -q 'static bool is_wlan_ce_irq' kernel/irq/manage.c
           grep -q 'static void wlan_ce_affinity_mask' kernel/irq/manage.c
+          grep -q 'WLAN_CE_CPU_MAX 8' kernel/irq/manage.c
+          grep -q 'idx < 0 ? 0 : idx' kernel/irq/manage.c
+          grep -q 'for_each_online_cpu(cpu) {' kernel/irq/manage.c
           echo "=== build.sh (SukiSU-Ultra + SUSFS) ==="
           grep -q 'SukiSU-Ultra] builtin branch pinned at' build.sh
           grep -q 'KSU_PIN=4bec532dd447e2852aa8932afa768255350c103a' build.sh
@@ -6125,6 +6154,16 @@ jobs:
             exit 1
           fi
           echo "=== all pre-flight checks passed ==="
+
+      - name: 写入固件标识（日期戳）
+        run: |
+          set -e
+          AK=AnyKernel3/anykernel.sh
+          test -f "$AK"
+          grep -q '^kernel.string=' "$AK"
+          # 卡刷时 recovery/TWRP 顶部显示的固件标识，带编译日期
+          sed -i "s|^kernel.string=.*|kernel.string=xiaoxian gauguin SukiSU-Nova + SUSFS ${BUILD_DATE}|" "$AK"
+          grep -n '^kernel.string=' "$AK"
 
       - name: 执行build.sh
         run: |
@@ -6166,9 +6205,20 @@ jobs:
           fi
           echo "=== SUSFS object built and linked, no rejects ==="
 
+      - name: 产物加日期戳
+        run: |
+          set -e
+          test -n "$BUILD_DATE"
+          # 固件文件名：xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.zip
+          NAME="xiaoxian-gauguin-SukiSU-Nova-SUSFS-${BUILD_DATE}"
+          mv -v out/kernel.zip "out/${NAME}.zip"
+          echo "ARTIFACT_NAME=${NAME}" >> "$GITHUB_ENV"
+          echo "final firmware: out/${NAME}.zip"
+          ls -lh out/*.zip
+
       - name: 上传AnyKernel3刷机包
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-SukiSU-Ultra-SUSFS-${{ env.BUILD_DATE }}
-          path: out/kernel.zip
+          name: ${{ env.ARTIFACT_NAME }}
+          path: out/*.zip
           if-no-files-found: error
