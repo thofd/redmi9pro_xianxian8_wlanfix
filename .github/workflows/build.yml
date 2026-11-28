@@ -634,7 +634,7 @@ jobs:
                   '\t\tpos = s.index("\\n", s.index(anchor))\n'
                   '\t\tadd = ("\\nccflags-y += -Wno-error=implicit-function-declaration"\n'
                   '\t\t\t   " -Wno-error=incompatible-pointer-types"\n'
-                  '\t\t\t   " -Wno-error=implicit-int -Wno-error=designated-init")\n'
+                  '\t\t\t   " -Wno-error=implicit-int")\n'
                   '\t\tp.write_text(s[:pos] + add + s[pos:])\n'
                   '\t\tprint("[ksu-werror] relaxed -Werror for the KSU driver")\n'
                   '\telse:\n'
