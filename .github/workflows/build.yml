@@ -78,9 +78,10 @@ jobs:
                - CONFIG_RCU_PANIC_ON_STALL      1 -> 0  (warn but never panic/reboot)
           
             2) WLAN-CE IRQ spread (kernel/irq/manage.c), runtime and hotplug aware:
-               - identify IRQs by the registered name prefix "WLAN_CE": the ath10k
-                 snoc driver names its copy engines WLAN_CE_0 .. WLAN_CE_11.
-                 Vector numbers are re-assigned every boot, the names are not.
+               - identify IRQs by the registered name prefix "WLAN_CE": the
+                 qcacld/qca-wifi-host-cmn HIF layer names its copy engines
+                 WLAN_CE_0 .. WLAN_CE_11 (ce_tasklet.c ce_name[]). Vector
+                 numbers are re-assigned every boot, the names are not.
                - spread: every CE vector gets its own CPU, round-robin over
                  CPU0..CPU7, so the twelve WLAN vectors are distributed over all
                  eight cores instead of all of them landing on CPU0
@@ -88,6 +89,9 @@ jobs:
                  tree narrows every mask to cpumask_first(), and an SPI can only be
                  routed to a single target CPU anyway, so a 0-7 mask would silently
                  collapse back onto CPU0
+               - applied at __setup_irq() right AFTER the action is linked: the
+                 startup path runs irq_setup_affinity() before `*old_ptr = new`,
+                 so a name match there is a no-op and everything stays on CPU0
                - the CPU set is re-read from cpu_online_mask every time affinity is
                  programmed: offline cores are skipped, the rotation re-spreads over
                  the cores that are actually online, and the cpu_online_mask
@@ -114,6 +118,11 @@ jobs:
                  in as KSU_PACKAGE_NAME (com.sukisu.nova default, com.sukisu.ultra
                  for older SukiSU Ultra builds)
           
+            5) KernelSU precheck: build.sh compiles drivers/kernelsu/ right
+               after the defconfig, so a SukiSU/4.19 API mismatch fails in
+               ~2 minutes instead of ~20, and never gets masked by an
+               unrelated error elsewhere in the tree.
+
             4) Date stamp:
                - CONFIG_LOCALVERSION gets the BUILD_DATE supplied by the workflow
                  (e.g. "-xiaoxian-SukiSU-20261128"), so `uname -r` shows the build date
@@ -284,7 +293,9 @@ jobs:
                   ' * hardcoded CPU numbers.\n'
                   ' *\n'
                   ' * wlan_ce_index(): the WLAN driver registers its copy-engine vectors under the\n'
-                  ' *   names "WLAN_CE_0" .. "WLAN_CE_11" (ath10k snoc ce_name[]), so the number\n'
+                  ' *   names "WLAN_CE_0" .. "WLAN_CE_11"\n'
+                  ' *   (drivers/staging/qca-wifi-host-cmn/hif/src/ce/ce_tasklet.c: ce_name[],\n'
+                  ' *   requested through icnss_ce_request_irq() -> request_irq()), so the number\n'
                   ' *   behind the prefix is the CE index. Vector numbers are re-assigned on every\n'
                   ' *   boot, the names are not: name matching is the only stable identifier.\n'
                   ' *   Shared IRQs: walk the whole action chain. Returns -1 for non-CE IRQs.\n'
@@ -335,7 +346,8 @@ jobs:
                   '\t\t\t\t  struct cpumask *dst)\n'
                   '{\n'
                   '\tint idx = wlan_ce_index(desc);\n'
-                  '\tunsigned int cpu, n = 0, pick;\n'
+                  '\tint cpu;\n'
+                  '\tunsigned int n = 0, pick;\n'
                   '\n'
                   '\tcpumask_clear(dst);\n'
                   '\n'
@@ -436,6 +448,37 @@ jobs:
                   '\tret = irq_do_set_affinity(&desc->irq_data, &mask, false);\n'
               )
           
+              # __setup_irq(): the action is linked only after irq_startup(), so the
+              # name is still invisible to irq_setup_affinity() at that point. Re-apply
+              # the spread once the handler is in desc->action.
+              anchor_link = (
+                  '\tif (!irqd_has_set(&desc->irq_data, IRQD_PERF_CRITICAL))\n'
+                  '\t\t*old_ptr = new;\n'
+                  '\n'
+                  '\tirq_pm_install_action(desc, new);\n'
+              )
+              extra_link = (
+                  '#ifdef CONFIG_SMP\n'
+                  '\t/*\n'
+                  '\t * [gauguin WLAN-CE spread] irq_startup() above already ran\n'
+                  '\t * irq_setup_affinity(), but at that moment desc->action did not hold this\n'
+                  '\t * handler yet, so the "WLAN_CE" name could not be matched and the line\n'
+                  '\t * kept the default affinity (CPU0 - irq_do_set_affinity() narrows every\n'
+                  '\t * mask to cpumask_first()). Now that the action is linked, program the\n'
+                  '\t * spread. Lock context is the same as irq_set_affinity_locked().\n'
+                  '\t */\n'
+                  '\tif (is_wlan_ce_irq(desc)) {\n'
+                  '\t\tstruct cpumask wlan_mask;\n'
+                  '\n'
+                  '\t\twlan_ce_affinity_mask(desc, &wlan_mask);\n'
+                  '\t\tirq_do_set_affinity(&desc->irq_data, &wlan_mask, false);\n'
+                  '\t}\n'
+                  '#endif\n'
+                  '\n'
+              )
+              inject_link = anchor_link.replace(
+                  '\tirq_pm_install_action(desc, new);\n',
+                  extra_link + '\tirq_pm_install_action(desc, new);\n', 1)
               try:
                   s = open(p, encoding='utf-8').read()
                   if 'is_wlan_ce_irq' in s:
@@ -443,7 +486,8 @@ jobs:
                       return
                   for name, a in [('include', anchor_inc), ('helper', anchor_helper),
                                   ('__irq_set_affinity', anchor_set),
-                                  ('irq_setup_affinity', anchor_setup)]:
+                                  ('irq_setup_affinity', anchor_setup),
+                                  ('__setup_irq', anchor_link)]:
                       if a not in s:
                           errors.append('%s: %s anchor not found (kernel source mismatch)' % (p, name))
                           return
@@ -451,8 +495,9 @@ jobs:
                   s = s.replace(anchor_helper, helper, 1)
                   s = s.replace(anchor_set, inject_set, 1)
                   s = s.replace(anchor_setup, inject_setup, 1)
+                  s = s.replace(anchor_link, inject_link, 1)
                   open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                  print('[OK] %s: WLAN-CE spread over CPU0..CPU7 (name match + per-CE rotation)' % p)
+                  print('[OK] %s: WLAN-CE spread over CPU0..CPU7 (__setup_irq + irq_set_affinity)' % p)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -466,6 +511,24 @@ jobs:
                   'KernelSU-Next/next/kernel/setup.sh" | bash -s legacy'
               )
               anchor_patch = 'patch -p1 < scope_min_manual_hooks_next.patch'
+
+              # [precheck] compile drivers/kernelsu alone right after defconfig.
+              anchor_defconfig = 'make ${args[@]} gauguin_kali_defconfig'
+              precheck = (
+                  anchor_defconfig + '\n'
+                  '\n'
+                  '# [precheck] Compile the KernelSU driver alone first: it is a unity build\n'
+                  '# that touches every kernel API SukiSU needs, so a version mismatch shows\n'
+                  '# up in ~2 minutes instead of being buried in a 20-minute full build.\n'
+                  '# The main build below reuses these objects.\n'
+                  'echo "=== [precheck] drivers/kernelsu ==="\n'
+                  'if ! make ${args[@]} drivers/kernelsu/; then\n'
+                  '\techo "::error::drivers/kernelsu failed to compile (SukiSU vs this kernel)"\n'
+                  '\techo "::error::this is NOT a WLAN/irq failure - see the errors above"\n'
+                  '\texit 1\n'
+                  'fi\n'
+                  'echo "=== [precheck] drivers/kernelsu OK ==="\n'
+              )
           
               # SukiSU-Ultra == SukiSU-Nova (project renamed). The builtin branch is
               # the non-GKI branch: LSM hooks, no CONFIG_KPROBES dependency.
@@ -552,6 +615,32 @@ jobs:
                   'else:\n'
                   '    print("[4.19 compat] event.c already compat")\n'
                   'PYEOF\n'
+                  '# [ksu-werror] A vendor 4.19 tree trips -Werror on things the driver legitimately\n'
+                  '# needs (missing prototypes for backported helpers, pointer-type differences\n'
+                  '# between CAF and mainline). Relax exactly those four to warnings for the KSU\n'
+                  '# driver only - anything genuinely missing still fails at link time with a\n'
+                  '# clear "undefined symbol" instead of a confusing warning-as-error.\n'
+                  'python3 - <<\'PYEOF\'\n'
+                  'import pathlib\n'
+                  'p = pathlib.Path("KernelSU/kernel/Makefile")\n'
+                  'if not p.is_file():\n'
+                  '\traise SystemExit("[ksu-werror] ERROR: missing " + str(p))\n'
+                  's = p.read_text()\n'
+                  'if "Wno-error=incompatible-pointer-types" in s:\n'
+                  '\tprint("[ksu-werror] already relaxed")\n'
+                  'else:\n'
+                  '\tanchor = "ccflags-y += -Wno-strict-prototypes"\n'
+                  '\tif anchor in s:\n'
+                  '\t\tpos = s.index("\\n", s.index(anchor))\n'
+                  '\t\tadd = ("\\nccflags-y += -Wno-error=implicit-function-declaration"\n'
+                  '\t\t\t   " -Wno-error=incompatible-pointer-types"\n'
+                  '\t\t\t   " -Wno-error=implicit-int -Wno-error=designated-init")\n'
+                  '\t\tp.write_text(s[:pos] + add + s[pos:])\n'
+                  '\t\tprint("[ksu-werror] relaxed -Werror for the KSU driver")\n'
+                  '\telse:\n'
+                  '\t\tprint("[ksu-werror] WARN: ccflags anchor not found, skipped")\n'
+                  'PYEOF\n'
+                  '\n'
                   'grep -q \'ksu_access_ok(u64_to_user_ptr(cmd.result_code)\' KernelSU/kernel/extension/kpm/kpm.c\n'
                   'grep -q \'ksu_strncpy_from_user_nofault(arg,\' KernelSU/kernel/sulog/event.c\n'
                   '\n'
@@ -693,6 +782,13 @@ jobs:
                   else:
                       errors.append('%s: manual-hook patch line not found (driver will be undetectable)' % p)
           
+                  if anchor_defconfig in s and 'drivers/kernelsu/' not in s:
+                      s = s.replace(anchor_defconfig, precheck, 1)
+                      changed = True
+                      print('[OK] %s: KSU precheck before the full build' % p)
+                  else:
+                      errors.append('%s: defconfig make line not found' % p)
+
                   if changed:
                       open(p, 'w', encoding='utf-8', newline='\n').write(s)
                       print('[OK] %s: SukiSU-Ultra builtin + manual-hook patch retained' % p)
@@ -6154,6 +6250,9 @@ jobs:
           grep -q 'patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH"' build.sh
           grep -q 'SUSFS_VERSION "v2.4.0"' build.sh
           grep -q 'SUSFS fixup' build.sh
+          grep -q 'Wno-error=incompatible-pointer-types' build.sh
+          grep -q 'drivers/kernelsu failed to compile' build.sh
+          grep -q 'drivers/kernelsu/; then' build.sh
           grep -q 'fs/stat.c' build.sh
           if grep -q 'susfs_set_current_proc_no_su(void) {}' build.sh; then
             echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
