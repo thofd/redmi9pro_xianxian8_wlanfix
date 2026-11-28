@@ -362,6 +362,19 @@ jobs:
                   'fallback:\n'
                   '\tcpumask_copy(dst, cpu_online_mask);\n'
                   '}\n'
+                  '\n'
+                  '/*\n'
+                  ' * [injection tail] Do not delete.\n'
+                  ' *\n'
+                  ' * The patcher replaces the anchor\n'
+                  ' *     static bool __irq_can_set_affinity(struct irq_desc *desc)\n'
+                  ' *     {\n'
+                  ' * with everything above this comment, so the anchor head has to be\n'
+                  ' * re-created here - otherwise the original function body that follows in\n'
+                  ' * manage.c loses its signature and the file stops compiling.\n'
+                  ' */\n'
+                  'static bool __irq_can_set_affinity(struct irq_desc *desc)\n'
+                  '{\n'
               )
           
               anchor_set = (
