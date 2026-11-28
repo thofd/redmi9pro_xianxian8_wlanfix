@@ -517,6 +517,13 @@ jobs:
               precheck = (
                   anchor_defconfig + '\n'
                   '\n'
+                  '# [precheck] `make drivers/kernelsu/` only walks that subtree, so the\n'
+                  '# generated headers it needs (include/generated/compile.h, bounds.h,\n'
+                  '# timeconst.h, asm-offsets.h, ...) are never produced. Run `prepare`\n'
+                  '# first - it builds the scripts/ host programs and writes every\n'
+                  '# include/generated/ header without starting the arm64 compile.\n'
+                  'make ${args[@]} prepare\n'
+                  '\n'
                   '# [precheck] Compile the KernelSU driver alone first: it is a unity build\n'
                   '# that touches every kernel API SukiSU needs, so a version mismatch shows\n'
                   '# up in ~2 minutes instead of being buried in a 20-minute full build.\n'
@@ -6252,6 +6259,7 @@ jobs:
           grep -q 'SUSFS fixup' build.sh
           grep -q 'Wno-error=incompatible-pointer-types' build.sh
           grep -q 'drivers/kernelsu failed to compile' build.sh
+          grep -q 'make ${args[@]} prepare' build.sh
           grep -q 'drivers/kernelsu/; then' build.sh
           grep -q 'fs/stat.c' build.sh
           if grep -q 'susfs_set_current_proc_no_su(void) {}' build.sh; then
