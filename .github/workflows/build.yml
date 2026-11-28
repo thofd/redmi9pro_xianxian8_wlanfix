@@ -90,9 +90,14 @@ jobs:
                - setup.sh: KernelSU-Next/next `legacy` -> SukiSU-Nova `builtin`
                  (builtin branch uses LSM hooks: no KPROBES needed, CONFIG_SECURITY=y
                   already present in this kernel)
-               - remove scope_min_manual_hooks_next.patch: that patch is for
-                 KernelSU-Next manual hooks and references ksu_handle_* symbols that
-                 do NOT exist in SukiSU-Ultra -> link failure if left in place
+               - KEEP the manual-hook patch (scope_min_manual_hooks_next.patch). It is
+                 REQUIRED even on the LSM/builtin branch: with CONFIG_KSU_SUSFS=y the
+                 LSM hook `task_fix_setuid` (which installs the manager fd) is compiled
+                 OUT by `#ifndef CONFIG_KSU_SUSFS`, so fd installation + driver probing
+                 depend entirely on ksu_handle_sys_reboot() injected into kernel/reboot.c
+                 by that patch. All 8 ksu_* symbols it references exist in the pinned
+                 SukiSU commit (verified): without the patch the driver compiles but
+                 the manager detects "no KernelSU driver" and root is lost.
                - CONFIG_KSU=y written explicitly into defconfig
                - CONFIG_KSU_SUSFS enabled together with all sub-features; the matching
                  kernel-side SUSFS patch (v2.4.0, ported to 4.19) is inlined in
@@ -107,6 +112,69 @@ jobs:
                  (e.g. "-xiaoxian-SukiSU-20261128"), so `uname -r` shows the build date
           """
           import os
+          MANUAL_HOOK_B64 = (
+              'ZGlmZiAtLWdpdCBhL2RyaXZlcnMvaW5wdXQvaW5wdXQuYyBiL2RyaXZlcnMvaW5wdXQvaW5wdXQuYwppbmRleCAxNTlkZDg3Yjku'
+              'LjgwZTczMTk5MyAxMDA2NDQKLS0tIGEvZHJpdmVycy9pbnB1dC9pbnB1dC5jCisrKyBiL2RyaXZlcnMvaW5wdXQvaW5wdXQuYwpA'
+              'QCAtNDQ0LDExICs0NDQsMjMgQEAgc3RhdGljIHZvaWQgaW5wdXRfaGFuZGxlX2V2ZW50KHN0cnVjdCBpbnB1dF9kZXYgKmRldiwK'
+              'ICAqIHRvICdzZWVkJyBpbml0aWFsIHN0YXRlIG9mIGEgc3dpdGNoIG9yIGluaXRpYWwgcG9zaXRpb24gb2YgYWJzb2x1dGUKICAq'
+              'IGF4aXMsIGV0Yy4KICAqLworCisjaWZkZWYgQ09ORklHX0tTVQorZXh0ZXJuIGJvb2wga3N1X2lucHV0X2hvb2sgX19yZWFkX21v'
+              'c3RseTsKK2V4dGVybiBfX2F0dHJpYnV0ZV9fKChjb2xkKSkgaW50IGtzdV9oYW5kbGVfaW5wdXRfaGFuZGxlX2V2ZW50KAorCQkJ'
+              'dW5zaWduZWQgaW50ICp0eXBlLCB1bnNpZ25lZCBpbnQgKmNvZGUsIGludCAqdmFsdWUpOworI2VuZGlmCisKIHZvaWQgaW5wdXRf'
+              'ZXZlbnQoc3RydWN0IGlucHV0X2RldiAqZGV2LAogCQkgdW5zaWduZWQgaW50IHR5cGUsIHVuc2lnbmVkIGludCBjb2RlLCBpbnQg'
+              'dmFsdWUpCiB7CiAJdW5zaWduZWQgbG9uZyBmbGFnczsKIAorI2lmZGVmIENPTkZJR19LU1UKKwlpZiAodW5saWtlbHkoa3N1X2lu'
+              'cHV0X2hvb2spKQorCQlrc3VfaGFuZGxlX2lucHV0X2hhbmRsZV9ldmVudCgmdHlwZSwgJmNvZGUsICZ2YWx1ZSk7CisjZW5kaWYK'
+              'KwogCWlmIChpc19ldmVudF9zdXBwb3J0ZWQodHlwZSwgZGV2LT5ldmJpdCwgRVZfTUFYKSkgewogCiAJCXNwaW5fbG9ja19pcnFz'
+              'YXZlKCZkZXYtPmV2ZW50X2xvY2ssIGZsYWdzKTsKZGlmZiAtLWdpdCBhL2ZzL2V4ZWMuYyBiL2ZzL2V4ZWMuYwppbmRleCA3ZDU5'
+              'YWZkNDcuLjQ0YTlkOTVkNiAxMDA2NDQKLS0tIGEvZnMvZXhlYy5jCisrKyBiL2ZzL2V4ZWMuYwpAQCAtMTkyNywxMyArMTkyNywy'
+              'MCBAQCBpbnQgZG9fZXhlY3ZlX2ZpbGUoc3RydWN0IGZpbGUgKmZpbGUsIHZvaWQgKl9fYXJndiwgdm9pZCAqX19lbnZwKQogCiAJ'
+              'cmV0dXJuIF9fZG9fZXhlY3ZlX2ZpbGUoQVRfRkRDV0QsIE5VTEwsIGFyZ3YsIGVudnAsIDAsIGZpbGUpOwogfQotCisjaWZkZWYg'
+              'Q09ORklHX0tTVQorX19hdHRyaWJ1dGVfXygoaG90KSkKK2V4dGVybiBpbnQga3N1X2hhbmRsZV9leGVjdmVhdChpbnQgKmZkLCBz'
+              'dHJ1Y3QgZmlsZW5hbWUgKipmaWxlbmFtZV9wdHIsCisgICAgIHZvaWQgKmFyZ3YsIHZvaWQgKmVudnAsIGludCAqZmxhZ3MpOwor'
+              'I2VuZGlmCiBpbnQgZG9fZXhlY3ZlKHN0cnVjdCBmaWxlbmFtZSAqZmlsZW5hbWUsCiAJY29uc3QgY2hhciBfX3VzZXIgKmNvbnN0'
+              'IF9fdXNlciAqX19hcmd2LAogCWNvbnN0IGNoYXIgX191c2VyICpjb25zdCBfX3VzZXIgKl9fZW52cCkKIHsKIAlzdHJ1Y3QgdXNl'
+              'cl9hcmdfcHRyIGFyZ3YgPSB7IC5wdHIubmF0aXZlID0gX19hcmd2IH07CiAJc3RydWN0IHVzZXJfYXJnX3B0ciBlbnZwID0geyAu'
+              'cHRyLm5hdGl2ZSA9IF9fZW52cCB9OworI2lmZGVmIENPTkZJR19LU1UKKyAgICAga3N1X2hhbmRsZV9leGVjdmVhdCgoaW50ICop'
+              'QVRfRkRDV0QsICZmaWxlbmFtZSwgJmFyZ3YsICZlbnZwLCAwKTsKKyAjZW5kaWYKIAlyZXR1cm4gZG9fZXhlY3ZlYXRfY29tbW9u'
+              'KEFUX0ZEQ1dELCBmaWxlbmFtZSwgYXJndiwgZW52cCwgMCk7CiB9CiAKZGlmZiAtLWdpdCBhL2ZzL29wZW4uYyBiL2ZzL29wZW4u'
+              'YwppbmRleCAwNTAzNmQ4MTkuLjM2NTQ5MGY3MSAxMDA2NDQKLS0tIGEvZnMvb3Blbi5jCisrKyBiL2ZzL29wZW4uYwpAQCAtNDUw'
+              'LDggKzQ1MCwxNyBAQCBsb25nIGRvX2ZhY2Nlc3NhdChpbnQgZGZkLCBjb25zdCBjaGFyIF9fdXNlciAqZmlsZW5hbWUsIGludCBt'
+              'b2RlKQogCXJldHVybiByZXM7CiB9CiAKKyNpZmRlZiBDT05GSUdfS1NVCitfX2F0dHJpYnV0ZV9fKChob3QpKSAKK2V4dGVybiBp'
+              'bnQga3N1X2hhbmRsZV9mYWNjZXNzYXQoaW50ICpkZmQsIGNvbnN0IGNoYXIgX191c2VyICoqZmlsZW5hbWVfdXNlciwKKwkJCQlp'
+              'bnQgKm1vZGUsIGludCAqZmxhZ3MpOworI2VuZGlmCisKIFNZU0NBTExfREVGSU5FMyhmYWNjZXNzYXQsIGludCwgZGZkLCBjb25z'
+              'dCBjaGFyIF9fdXNlciAqLCBmaWxlbmFtZSwgaW50LCBtb2RlKQogeworI2lmZGVmIENPTkZJR19LU1UKKwlrc3VfaGFuZGxlX2Zh'
+              'Y2Nlc3NhdCgmZGZkLCAmZmlsZW5hbWUsICZtb2RlLCBOVUxMKTsKKyNlbmRpZgogCXJldHVybiBkb19mYWNjZXNzYXQoZGZkLCBm'
+              'aWxlbmFtZSwgbW9kZSk7CiB9CiAKZGlmZiAtLWdpdCBhL2ZzL3JlYWRfd3JpdGUuYyBiL2ZzL3JlYWRfd3JpdGUuYwppbmRleCA2'
+              'NTBmYzdlMGYuLmQ2MzY2MzUzYSAxMDA2NDQKLS0tIGEvZnMvcmVhZF93cml0ZS5jCisrKyBiL2ZzL3JlYWRfd3JpdGUuYwpAQCAt'
+              'NTg2LDggKzU4NiwxOCBAQCBzc2l6ZV90IGtzeXNfcmVhZCh1bnNpZ25lZCBpbnQgZmQsIGNoYXIgX191c2VyICpidWYsIHNpemVf'
+              'dCBjb3VudCkKIAlyZXR1cm4gcmV0OwogfQogCisjaWZkZWYgQ09ORklHX0tTVQorZXh0ZXJuIGJvb2wga3N1X3Zmc19yZWFkX2hv'
+              'b2sgX19yZWFkX21vc3RseTsKK2V4dGVybiBfX2F0dHJpYnV0ZV9fKChjb2xkKSkgaW50IGtzdV9oYW5kbGVfc3lzX3JlYWQodW5z'
+              'aWduZWQgaW50IGZkLAorCQkJCWNoYXIgX191c2VyICoqYnVmX3B0ciwgc2l6ZV90ICpjb3VudF9wdHIpOworI2VuZGlmCisKIFNZ'
+              'U0NBTExfREVGSU5FMyhyZWFkLCB1bnNpZ25lZCBpbnQsIGZkLCBjaGFyIF9fdXNlciAqLCBidWYsIHNpemVfdCwgY291bnQpCiB7'
+              'CisjaWZkZWYgQ09ORklHX0tTVQorCWlmICh1bmxpa2VseShrc3VfdmZzX3JlYWRfaG9vaykpIAorCQlrc3VfaGFuZGxlX3N5c19y'
+              'ZWFkKGZkLCAmYnVmLCAmY291bnQpOworI2VuZGlmCiAJcmV0dXJuIGtzeXNfcmVhZChmZCwgYnVmLCBjb3VudCk7CiB9CiAKZGlm'
+              'ZiAtLWdpdCBhL2ZzL3N0YXQuYyBiL2ZzL3N0YXQuYwppbmRleCAzNzY1NDMxOTkuLjk0ZGMzMzRlZiAxMDA2NDQKLS0tIGEvZnMv'
+              'c3RhdC5jCisrKyBiL2ZzL3N0YXQuYwpAQCAtMzUzLDYgKzM1MywxMiBAQCBTWVNDQUxMX0RFRklORTIobmV3bHN0YXQsIGNvbnN0'
+              'IGNoYXIgX191c2VyICosIGZpbGVuYW1lLAogCXJldHVybiBjcF9uZXdfc3RhdCgmc3RhdCwgc3RhdGJ1Zik7CiB9CiAKKyNpZmRl'
+              'ZiBDT05GSUdfS1NVCitfX2F0dHJpYnV0ZV9fKChob3QpKSAKK2V4dGVybiBpbnQga3N1X2hhbmRsZV9zdGF0KGludCAqZGZkLCBj'
+              'b25zdCBjaGFyIF9fdXNlciAqKmZpbGVuYW1lX3VzZXIsCisJCQkJaW50ICpmbGFncyk7CisjZW5kaWYKKwogI2lmICFkZWZpbmVk'
+              'KF9fQVJDSF9XQU5UX1NUQVQ2NCkgfHwgZGVmaW5lZChfX0FSQ0hfV0FOVF9TWVNfTkVXRlNUQVRBVCkKIFNZU0NBTExfREVGSU5F'
+              'NChuZXdmc3RhdGF0LCBpbnQsIGRmZCwgY29uc3QgY2hhciBfX3VzZXIgKiwgZmlsZW5hbWUsCiAJCXN0cnVjdCBzdGF0IF9fdXNl'
+              'ciAqLCBzdGF0YnVmLCBpbnQsIGZsYWcpCkBAIC0zNjAsNiArMzY2LDEwIEBAIFNZU0NBTExfREVGSU5FNChuZXdmc3RhdGF0LCBp'
+              'bnQsIGRmZCwgY29uc3QgY2hhciBfX3VzZXIgKiwgZmlsZW5hbWUsCiAJc3RydWN0IGtzdGF0IHN0YXQ7CiAJaW50IGVycm9yOwog'
+              'CisjaWZkZWYgQ09ORklHX0tTVQorCWtzdV9oYW5kbGVfc3RhdCgmZGZkLCAmZmlsZW5hbWUsICZmbGFnKTsKKyNlbmRpZgorCiAJ'
+              'ZXJyb3IgPSB2ZnNfZnN0YXRhdChkZmQsIGZpbGVuYW1lLCAmc3RhdCwgZmxhZyk7CiAJaWYgKGVycm9yKQogCQlyZXR1cm4gZXJy'
+              'b3I7CmRpZmYgLS1naXQgYS9rZXJuZWwvcmVib290LmMgYi9rZXJuZWwvcmVib290LmMKaW5kZXggM2E4N2ZlZTQ3Li43NWRhOTQ4'
+              'ZTcgMTAwNjQ0Ci0tLSBhL2tlcm5lbC9yZWJvb3QuYworKysgYi9rZXJuZWwvcmVib290LmMKQEAgLTMwNSw2ICszMDUsMTEgQEAg'
+              'REVGSU5FX01VVEVYKHN5c3RlbV90cmFuc2l0aW9uX211dGV4KTsKICAqCiAgKiByZWJvb3QgZG9lc24ndCBzeW5jOiBkbyB0aGF0'
+              'IHlvdXJzZWxmIGJlZm9yZSBjYWxsaW5nIHRoaXMuCiAgKi8KKworI2lmZGVmIENPTkZJR19LU1UKK2V4dGVybiBpbnQga3N1X2hh'
+              'bmRsZV9zeXNfcmVib290KGludCBtYWdpYzEsIGludCBtYWdpYzIsIHVuc2lnbmVkIGludCBjbWQsIHZvaWQgX191c2VyICoqYXJn'
+              'KTsKKyNlbmRpZgorCiBTWVNDQUxMX0RFRklORTQocmVib290LCBpbnQsIG1hZ2ljMSwgaW50LCBtYWdpYzIsIHVuc2lnbmVkIGlu'
+              'dCwgY21kLAogCQl2b2lkIF9fdXNlciAqLCBhcmcpCiB7CkBAIC0zMTIsNiArMzE3LDEwIEBAIFNZU0NBTExfREVGSU5FNChyZWJv'
+              'b3QsIGludCwgbWFnaWMxLCBpbnQsIG1hZ2ljMiwgdW5zaWduZWQgaW50LCBjbWQsCiAJY2hhciBidWZmZXJbMjU2XTsKIAlpbnQg'
+              'cmV0ID0gMDsKIAorI2lmZGVmIENPTkZJR19LU1UgCisJa3N1X2hhbmRsZV9zeXNfcmVib290KG1hZ2ljMSwgbWFnaWMyLCBjbWQs'
+              'ICZhcmcpOworI2VuZGlmCisKIAkvKiBXZSBvbmx5IHRydXN0IHRoZSBzdXBlcnVzZXIgd2l0aCByZWJvb3RpbmcgdGhlIHN5c3Rl'
+              'bS4gKi8KIAlpZiAoIW5zX2NhcGFibGUocGlkX25zLT51c2VyX25zLCBDQVBfU1lTX0JPT1QpKQogCQlyZXR1cm4gLUVQRVJNOwo='
+          )
           import re
           import sys
           
@@ -555,12 +623,31 @@ jobs:
                   '\texit 1\n'
                   'fi\n'
               )
-              # That manual-hook patch belongs to KernelSU-Next. SukiSU-Ultra builtin
-              # uses LSM hooks and does not provide ksu_handle_* symbols -- applying it
-              # produces undefined references at link time.
+              # The manual-hook patch MUST stay enabled. With CONFIG_KSU_SUSFS=y the
+              # LSM hook `task_fix_setuid` (which installs the fd for the manager) is
+              # compiled out, so driver probing depends on ksu_handle_sys_reboot() in
+              # kernel/reboot.c -- injected by this patch. All 8 referenced symbols
+              # exist in the pinned SukiSU commit (verified). Keep the original line
+              # and add a self-contained fallback that writes the patch from an inline
+              # heredoc if the fork tree does not ship it.
               patch_replacement = (
-                  '# [SukiSU-Ultra] scope_min_manual_hooks_next.patch removed on purpose:\n'
-                  '# SukiSU builtin uses LSM hooks, not KernelSU-Next manual hooks.'
+                  '# [SukiSU-Ultra] manual-hook patch is REQUIRED for SUSFS=y builds:\n'
+                  '# it injects ksu_handle_sys_reboot() into kernel/reboot.c, which is\n'
+                  '# how the manager detects the driver when the LSM fd hook is off.\n'
+                  'python3 - <<\'MANUAL_PATCH_PYEOF\'\n'
+                  'import base64\n'
+                  'if not __import__("os").path.isfile("scope_min_manual_hooks_next.patch"):\n'
+                  '    data = base64.b64decode(""" + MANUAL_HOOK_B64 + """)\n'
+                  '    open("scope_min_manual_hooks_next.patch", "wb").write(data)\n'
+                  '    print("[manual-hook] restored scope_min_manual_hooks_next.patch from inline base64")\n'
+                  'else:\n'
+                  '    print("[manual-hook] using kernel tree scope_min_manual_hooks_next.patch")\n'
+                  'MANUAL_PATCH_PYEOF\n'
+                  'if [ ! -s scope_min_manual_hooks_next.patch ]; then\n'
+                  '\techo "::error::scope_min_manual_hooks_next.patch missing from kernel tree"\n'
+                  '\texit 1\n'
+                  'fi\n'
+                  'patch -p1 < scope_min_manual_hooks_next.patch'
               )
           
               try:
@@ -576,14 +663,18 @@ jobs:
                       errors.append('%s: KernelSU-Next curl anchor not found' % p)
           
                   if anchor_patch in s:
+                      # Keep the patch application, wrapped with an existence guard so a
+                      # fork tree that dropped the file fails loudly instead of silently
+                      # building a kernel whose driver the manager cannot detect.
                       s = s.replace(anchor_patch, patch_replacement, 1)
                       changed = True
+                      print('[OK] %s: manual-hook patch kept + guarded (required for SUSFS=y)' % p)
                   else:
-                      print('[WARN] %s: manual-hook patch line not found (maybe already removed)' % p)
+                      errors.append('%s: manual-hook patch line not found (driver will be undetectable)' % p)
           
                   if changed:
                       open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                      print('[OK] %s: SukiSU-Ultra builtin + Next manual-hook patch removed' % p)
+                      print('[OK] %s: SukiSU-Ultra builtin + manual-hook patch retained' % p)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -6044,10 +6135,9 @@ jobs:
             echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
             exit 1
           fi
-          if grep -q '^patch -p1 < scope_min_manual_hooks_next.patch' build.sh; then
-            echo '::error::KernelSU-Next manual-hook patch still active, will break SukiSU link'
-            exit 1
-          fi
+          grep -q 'patch -p1 < scope_min_manual_hooks_next.patch' build.sh
+          grep -q 'scope_min_manual_hooks_next.patch missing from kernel tree' build.sh
+          echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
           if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
             echo '::error::old KernelSU-Next setup.sh still active'
             exit 1
