@@ -6259,7 +6259,7 @@ jobs:
           grep -q 'SUSFS fixup' build.sh
           grep -q 'Wno-error=incompatible-pointer-types' build.sh
           grep -q 'drivers/kernelsu failed to compile' build.sh
-          grep -q 'make ${args[@]} prepare' build.sh
+          grep -Fq 'make ${args[@]} prepare' build.sh
           grep -q 'drivers/kernelsu/; then' build.sh
           grep -q 'fs/stat.c' build.sh
           if grep -q 'susfs_set_current_proc_no_su(void) {}' build.sh; then
