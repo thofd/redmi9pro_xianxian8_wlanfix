@@ -543,7 +543,7 @@ jobs:
               # setup.sh clones https://github.com/SukiSU-Nova/SukiSU-Nova itself and
               # checks out the ref given as $1. Pin it to a commit so an upstream
               # branch-head change cannot silently alter the driver mid-build.
-              KSU_PIN = '4bec532dd447e2852aa8932afa768255350c103a'
+              KSU_PIN = '5a3ec4145059ed2c4f22c70a16a28a616e104c33'
               hardened = (
                   f'# [SukiSU-Ultra] builtin branch pinned at {KSU_PIN}: LSM hook, no KPROBES, no manual-hook patch.\n'
                   f'KSU_PIN={KSU_PIN}\n'
@@ -791,14 +791,14 @@ jobs:
                       errors.append('%s: KernelSU-Next curl anchor not found' % p)
           
                   if anchor_patch in s:
-                      # Keep the patch application, wrapped with an existence guard so a
-                      # fork tree that dropped the file fails loudly instead of silently
-                      # building a kernel whose driver the manager cannot detect.
-                      s = s.replace(anchor_patch, patch_replacement, 1)
+                      # builtin-new: syscall hooks live in kernel/hook/ and the SUSFS
+                      # patch inline-hooks fs/*.c itself, so the legacy manual-hook
+                      # patch (built for the builtin branch) must NOT be applied.
+                      s = s.replace(anchor_patch, '# [builtin-new] manual-hook patch not needed (native syscall hooks + SUSFS inline hooks)\n', 1)
                       changed = True
-                      print('[OK] %s: manual-hook patch kept + guarded (required for SUSFS=y)' % p)
+                      print('[OK] %s: manual-hook patch dropped (builtin-new hooks natively)' % p)
                   else:
-                      errors.append('%s: manual-hook patch line not found (driver will be undetectable)' % p)
+                      print('[SKIP] %s: manual-hook patch line already absent' % p)
           
                   if anchor_defconfig in s and 'drivers/kernelsu/' not in s:
                       s = s.replace(anchor_defconfig, precheck, 1)
@@ -6257,7 +6257,7 @@ jobs:
           grep -q 'for_each_online_cpu(cpu) {' kernel/irq/manage.c
           echo "=== build.sh (SukiSU-Ultra + SUSFS) ==="
           grep -q 'SukiSU-Ultra] builtin branch pinned at' build.sh
-          grep -q 'KSU_PIN=4bec532dd447e2852aa8932afa768255350c103a' build.sh
+          grep -q 'KSU_PIN=5a3ec4145059ed2c4f22c70a16a28a616e104c33' build.sh
           grep -q 'sh /tmp/sukisu_setup.sh "$KSU_PIN"' build.sh
           grep -q 'pinned commit mismatch' build.sh
           grep -q 'KERNEL_VERSION(5, 10, 0)' build.sh
@@ -6279,9 +6279,8 @@ jobs:
             echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
             exit 1
           fi
-          grep -q 'patch -p1 < scope_min_manual_hooks_next.patch' build.sh
-          grep -q 'scope_min_manual_hooks_next.patch missing from kernel tree' build.sh
-          echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
+          grep -q 'manual-hook patch not needed' build.sh
+          echo "=== manual-hook patch dropped (builtin-new native hooks) ==="
           if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
             echo '::error::old KernelSU-Next setup.sh still active'
             exit 1
@@ -6319,7 +6318,7 @@ jobs:
             exit 1
           fi
           echo "=== verify SukiSU pinned commit ==="
-          test "$(git -C KernelSU rev-parse HEAD)" = "4bec532dd447e2852aa8932afa768255350c103a"
+          test "$(git -C KernelSU rev-parse HEAD)" = "5a3ec4145059ed2c4f22c70a16a28a616e104c33"
           echo "=== verify KSU + SUSFS were compiled in ==="
           grep -E '^CONFIG_KSU=' out/.config
           grep -q '^CONFIG_KSU=y$' out/.config
