@@ -562,6 +562,10 @@ jobs:
                   '\techo "::error::SukiSU setup.sh could not be fetched after 5 attempts"\n'
                   '\texit 1\n'
                   'fi\n'
+                  '# builtin-new setup.sh has a bug: `git clone URL` omits the target\n'
+                  '# directory, so it clones into SukiSU-Nova/ while the next line does\n'
+                  '# `cd KernelSU`. Force the clone target, then let the script run.\n'
+                  "sed -i 's|git clone https://github.com/SukiSU-Nova/SukiSU-Nova |git clone https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU |' /tmp/sukisu_setup.sh\n"
                   'sh /tmp/sukisu_setup.sh "$KSU_PIN"\n'
                   'if [ "$(git -C KernelSU rev-parse HEAD 2>/dev/null)" != "$KSU_PIN" ]; then\n'
                   '\techo "::error::SukiSU pinned commit mismatch: $(git -C KernelSU rev-parse HEAD 2>/dev/null)"\n'
