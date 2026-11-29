@@ -127,7 +127,8 @@ jobs:
                - CONFIG_LOCALVERSION gets the BUILD_DATE supplied by the workflow
                  (e.g. "-xiaoxian-SukiSU-20261128"), so `uname -r` shows the build date
           """
-          import os          import re
+          import os
+          import re
           import sys
           
           errors = []
