@@ -12,6 +12,13 @@ name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
 #   fixwifi/manual_hooks.patch    手动钩子：注入 ksu_handle_sys_reboot() 等
 #                                 → SUSFS=y 时 LSM 的 task_fix_setuid 被编译掉，
 #                                   管理器探测驱动全靠这组钩子，缺了管理器会显示"未检测到内核"
+#                                   注意：这组钩子缺 setresuid，必须配合 fix_setresuid_hook.patch
+#   fixwifi/fix_setresuid_hook.patch 在 __sys_setresuid() 注入 ksu_handle_setresuid()
+#                                 → 关键！logcat 实证：管理器 Seccomp=2，"driver install syscall
+#                                   blocked by seccomp"。SUSFS 模式下 fd 安装+解除 seccomp 走
+#                                   ksu_handle_setresuid()（zygote fork app 时触发），LSM hook
+#                                   被编译掉后只剩这条路径；缺了它管理器永远拿不到驱动 fd，
+#                                   显示"未安装/未检测到内核/预览模式"
 #   fixwifi/fix_avc_spoof.patch   补 KSU_FEATURE_AVC_SPOOF(10003) 枚举与 no-op handler
 #                                 → SukiSU-Nova 管理器 v3.0.0 启动时探测该 feature，缺了同样报"未检测到内核"
 #   fixwifi/fix_ksu_susfs_abi.patch 修 ksu_handle_faccessat/stat 的用户指针 ABI
@@ -760,6 +767,15 @@ jobs:
                   '\texit 1\n'
                   'fi\n'
                   'patch -p1 < fixwifi/manual_hooks.patch\n'
+                  '# [setresuid 钩子] 关键：SUSFS=y 时 LSM task_fix_setuid 被编译掉，\n'
+                  '# 管理器 fd 安装 + 解除 seccomp 只能靠 ksu_handle_setresuid()。\n'
+                  '# 缺了它 -> 管理器 Seccomp=2 -> "driver install syscall blocked by seccomp"\n'
+                  '#          -> UI 显示"未检测到内核/预览模式"（logcat 实证）。\n'
+                  'if [ ! -s fixwifi/fix_setresuid_hook.patch ]; then\n'
+                  '\techo "::error::fixwifi/fix_setresuid_hook.patch missing from kernel tree"\n'
+                  '\texit 1\n'
+                  'fi\n'
+                  'patch -p1 --fuzz=3 < fixwifi/fix_setresuid_hook.patch\n'
                   '# [KSU SUSFS ABI 修复] ksu_handle_faccessat/stat take user pointers.\n'
                   'if [ ! -s fixwifi/fix_ksu_susfs_abi.patch ]; then\n'
                   '\techo "::error::fixwifi/fix_ksu_susfs_abi.patch missing from kernel tree"\n'
@@ -889,6 +905,8 @@ jobs:
           fi
           grep -q 'patch -p1 < fixwifi/manual_hooks.patch' build.sh
           grep -q 'fixwifi/manual_hooks.patch missing from kernel tree' build.sh
+          grep -q 'patch -p1 --fuzz=3 < fixwifi/fix_setresuid_hook.patch' build.sh
+          grep -q 'fixwifi/fix_setresuid_hook.patch missing from kernel tree' build.sh
           grep -q 'fix_dtb_order.py' build.sh
           grep -q 'python3 fixwifi/fix_dtb_order.py AnyKernel3/dtb' build.sh
           echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
