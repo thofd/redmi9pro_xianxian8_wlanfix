@@ -1,0 +1,35 @@
+diff --git a/KernelSU/kernel/ksu.c b/KernelSU/kernel/ksu.c
+index 9292d37..5480d20 100644
+--- a/KernelSU/kernel/ksu.c
++++ b/KernelSU/kernel/ksu.c
+@@ -277,6 +277,21 @@ static inline void ksu_print_build_info(void)
+ static char *spoof_version = NULL;
+ static char *spoof_release = NULL;
+ 
++/* [selinux-bootstrap] The builtin initcall runs at device_initcall time, long
++ * before userspace init loads the SELinux policy. apply_kernelsu_rules() and
++ * setup_ksu_cred() therefore see an empty policydb and silently do nothing,
++ * leaving ksu_cred without u:r:ksu:s0. Every later domain switch then fails
++ * with "domain is not ksu". Defer the bootstrap until the policy is in place
++ * (the LKM path gets this for free because insmod happens after boot). */
++static void ksu_selinux_bootstrap_work(struct work_struct *w)
++{
++	pr_info("KernelSU: delayed selinux bootstrap\n");
++	apply_kernelsu_rules();
++	cache_sid();
++	setup_ksu_cred();
++}
++static DECLARE_DELAYED_WORK(ksu_selinux_bootstrap_dwork, ksu_selinux_bootstrap_work);
++
+ static int __init kernelsu_init(void)
+ {
+ 	ksu_print_build_info();
+@@ -347,6 +362,8 @@ static int __init kernelsu_init(void)
+ #endif
+ 
+ 	ksu_lsm_hook_init();
++
++	schedule_delayed_work(&ksu_selinux_bootstrap_dwork, 10 * HZ);
+ 	return 0;
+ }
+ 
