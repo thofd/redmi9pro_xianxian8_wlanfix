@@ -6353,20 +6353,46 @@ jobs:
           fi
           echo "=== SUSFS object built and linked, no rejects ==="
 
-      - name: 产物加日期戳
+      - name: 产物加日期戳 + 生成 boot.img
         run: |
           set -e
           test -n "$BUILD_DATE"
           # 固件文件名：xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.zip
           NAME="xiaoxian-gauguin-SukiSU-Nova-SUSFS-${BUILD_DATE}"
           mv -v out/kernel.zip "out/${NAME}.zip"
+
+          # [img] Assemble a fastboot-flashable boot.img from the stock
+          # header/ramdisk template plus this build's Image and dtb.
+          python3 - <<'IMG_PYEOF'
+          import struct
+          PAGE = 4096
+          def al(n):
+              return (n + PAGE - 1) // PAGE * PAGE
+          header = bytearray(open('boot_template/header.bin', 'rb').read())
+          ramdisk = open('boot_template/ramdisk.img', 'rb').read()
+          img = open('AnyKernel3/Image', 'rb').read()
+          dtb = open('AnyKernel3/dtb', 'rb').read()
+          struct.pack_into('<I', header, 8, len(img))
+          struct.pack_into('<I', header, 16, len(ramdisk))
+          struct.pack_into('<I', header, 1648, len(dtb))
+          out = bytes(header)
+          out += img + b'\0' * (al(len(img)) - len(img))
+          out += ramdisk + b'\0' * (al(len(ramdisk)) - len(ramdisk))
+          out += dtb + b'\0' * (al(len(dtb)) - len(dtb))
+          open('out/kernel.img', 'wb').write(out)
+          print('[img] boot.img built:', len(out), 'bytes')
+          IMG_PYEOF
+          mv -v out/kernel.img "out/${NAME}.img"
+
           echo "ARTIFACT_NAME=${NAME}" >> "$GITHUB_ENV"
-          echo "final firmware: out/${NAME}.zip"
-          ls -lh out/*.zip
+          echo "final firmware: out/${NAME}.zip + out/${NAME}.img"
+          ls -lh out/*.zip out/*.img
 
       - name: 上传AnyKernel3刷机包
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: out/*.zip
+          path: |
+            out/*.zip
+            out/*.img
           if-no-files-found: error
