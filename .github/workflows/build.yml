@@ -543,7 +543,7 @@ jobs:
               # setup.sh clones https://github.com/SukiSU-Nova/SukiSU-Nova itself and
               # checks out the ref given as $1. Pin it to a commit so an upstream
               # branch-head change cannot silently alter the driver mid-build.
-              KSU_PIN = '5a3ec4145059ed2c4f22c70a16a28a616e104c33'
+              KSU_PIN = '4bec532dd447e2852aa8932afa768255350c103a'
               hardened = (
                   f'# [SukiSU-Ultra] builtin branch pinned at {KSU_PIN}: LSM hook, no KPROBES, no manual-hook patch.\n'
                   f'KSU_PIN={KSU_PIN}\n'
@@ -572,15 +572,14 @@ jobs:
                   '\texit 1\n'
                   'fi\n'
                   '\n'
-                  '# [selinux-bootstrap] builtin initcall runs at device_initcall time,\n'
-                  '# before userspace loads the selinux policy, so apply_kernelsu_rules()\n'
-                  '# and setup_ksu_cred() there are no-ops -> ksu_cred never gets\n'
-                  '# u:r:ksu:s0 and every domain switch fails ("domain is not ksu").\n'
-                  '# Defer the bootstrap by 10s, when the policy is in place.\n'
-                  'if [ -f fix_selinux_bootstrap.patch ]; then\n'
-                  '\tpatch -p1 < fix_selinux_bootstrap.patch\n'
+                  '# [avc-spoof] SukiSU-Nova manager v3.0.0 probes feature id 10003\n'
+                  '# (KSU_FEATURE_AVC_SPOOF) at startup; the builtin branch lacks the\n'
+                  '# enum + handler, so the probe fails and the manager reports no\n'
+                  '# kernel. Register a no-op handler to satisfy it.\n'
+                  'if [ -f fix_avc_spoof.patch ]; then\n'
+                  '\tpatch -p1 < fix_avc_spoof.patch\n'
                   'else\n'
-                  '\techo "::error::fix_selinux_bootstrap.patch missing from kernel tree"\n'
+                  '\techo "::error::fix_avc_spoof.patch missing from kernel tree"\n'
                   '\texit 1\n'
                   'fi\n'
                   '\n'
@@ -611,7 +610,7 @@ jobs:
                   '    raise SystemExit("[4.19 compat] ERROR: missing " + str(kpm))\n'
                   's = kpm.read_text()\n'
                   'old = "if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result)))"\n'
-                  'new = old  # builtin-new: no ksu_access_ok wrapper; access_ok is fine on 4.19\n'
+                  'new = "if (!ksu_access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result)))"\n'
                   'if new in s:\n'
                   '    print("[4.19 compat] kpm.c already compat")\n'
                   'elif old in s:\n'
@@ -627,7 +626,7 @@ jobs:
                   '    raise SystemExit("[4.19 compat] ERROR: missing " + str(evt))\n'
                   'lines = evt.read_text().splitlines(keepends=True)\n'
                   'old_call = "strncpy_from_user_nofault(arg,"\n'
-                  'new_call = old_call  # builtin-new: __weak 4.19 shim, no ksu_ prefix\n'
+                  'new_call = "ksu_strncpy_from_user_nofault(arg,"\n'
                   'n = 0\n'
                   'for i, line in enumerate(lines):\n'
                   '    if old_call in line and new_call not in line:\n'
@@ -665,8 +664,8 @@ jobs:
                   '\t\tprint("[ksu-werror] WARN: ccflags anchor not found, skipped")\n'
                   'PYEOF\n'
                   '\n'
-                  'grep -q \'access_ok(u64_to_user_ptr(cmd.result_code)\' KernelSU/kernel/extension/kpm/kpm.c\n'
-                  'grep -q \'strncpy_from_user_nofault(arg,\' KernelSU/kernel/sulog/event.c\n'
+                  'grep -q \'ksu_access_ok(u64_to_user_ptr(cmd.result_code)\' KernelSU/kernel/extension/kpm/kpm.c\n'
+                  'grep -q \'ksu_strncpy_from_user_nofault(arg,\' KernelSU/kernel/sulog/event.c\n'
                   '\n'
                   '# [no-susfs] preinit/ objects belong to the SUSFS path. With\n'
                   '# CONFIG_KSU_SUSFS=n, ksu_main.c unity-includes preinit/common/preinit.c,\n'
@@ -807,14 +806,11 @@ jobs:
                       errors.append('%s: KernelSU-Next curl anchor not found' % p)
           
                   if anchor_patch in s:
-                      # builtin-new: syscall hooks live in kernel/hook/ and the SUSFS
-                      # patch inline-hooks fs/*.c itself, so the legacy manual-hook
-                      # patch (built for the builtin branch) must NOT be applied.
-                      s = s.replace(anchor_patch, '# [builtin-new] manual-hook patch not needed (native syscall hooks + SUSFS inline hooks)\n', 1)
+                      s = s.replace(anchor_patch, patch_replacement, 1)
                       changed = True
-                      print('[OK] %s: manual-hook patch dropped (builtin-new hooks natively)' % p)
+                      print('[OK] %s: manual-hook patch kept + guarded (required for SUSFS=y)' % p)
                   else:
-                      print('[SKIP] %s: manual-hook patch line already absent' % p)
+                      errors.append('%s: manual-hook patch line not found (driver will be undetectable)' % p)
           
                   if anchor_defconfig in s and 'drivers/kernelsu/' not in s:
                       s = s.replace(anchor_defconfig, precheck, 1)
@@ -6273,12 +6269,12 @@ jobs:
           grep -q 'for_each_online_cpu(cpu) {' kernel/irq/manage.c
           echo "=== build.sh (SukiSU-Ultra + SUSFS) ==="
           grep -q 'SukiSU-Ultra] builtin branch pinned at' build.sh
-          grep -q 'KSU_PIN=5a3ec4145059ed2c4f22c70a16a28a616e104c33' build.sh
+          grep -q 'KSU_PIN=4bec532dd447e2852aa8932afa768255350c103a' build.sh
           grep -q 'sh /tmp/sukisu_setup.sh "$KSU_PIN"' build.sh
           grep -q 'pinned commit mismatch' build.sh
           grep -q 'KERNEL_VERSION(5, 10, 0)' build.sh
-          grep -q 'builtin-new: no ksu_access_ok wrapper' build.sh
-          grep -q 'builtin-new: __weak 4.19 shim' build.sh
+          grep -q 'ksu_access_ok(u64_to_user_ptr(cmd.result_code)' build.sh
+          grep -q 'ksu_strncpy_from_user_nofault(arg,' build.sh
           grep -q 'preinit/preinit.o preinit/blob.o' build.sh
           grep -q 'SUSFS_PATCH=/tmp/susfs_gauguin.patch' build.sh
           grep -q 'patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH"' build.sh
@@ -6295,8 +6291,9 @@ jobs:
             echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
             exit 1
           fi
-          grep -q 'manual-hook patch not needed' build.sh
-          echo "=== manual-hook patch dropped (builtin-new native hooks) ==="
+          grep -q 'patch -p1 < scope_min_manual_hooks_next.patch' build.sh
+          grep -q 'scope_min_manual_hooks_next.patch missing from kernel tree' build.sh
+          echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
           if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
             echo '::error::old KernelSU-Next setup.sh still active'
             exit 1
@@ -6334,7 +6331,7 @@ jobs:
             exit 1
           fi
           echo "=== verify SukiSU pinned commit ==="
-          test "$(git -C KernelSU rev-parse HEAD)" = "5a3ec4145059ed2c4f22c70a16a28a616e104c33"
+          test "$(git -C KernelSU rev-parse HEAD)" = "4bec532dd447e2852aa8932afa768255350c103a"
           echo "=== verify KSU + SUSFS were compiled in ==="
           grep -E '^CONFIG_KSU=' out/.config
           grep -q '^CONFIG_KSU=y$' out/.config
