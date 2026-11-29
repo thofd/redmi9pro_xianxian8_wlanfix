@@ -46,14 +46,14 @@ jobs:
             if wget -q --tries=3 --timeout=60 https://github.com/llvm/llvm-project/releases/download/llvmorg-14.0.6/clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz; then
               break
             fi
-            echo "llvm download failed (attempt $i/5), retrying..."
+            echo "llvm 下载失败 (attempt $i/5), retrying..."
             rm -f clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
             sleep 10
           done
           tar -xf clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
           rm -f clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
           mv clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4 llvm14
-          echo "=== clang self-test ==="
+          echo "=== clang 自检 ==="
           ./llvm14/bin/clang --version
 
       - name: 生成日期戳
@@ -61,7 +61,7 @@ jobs:
           set -e
           BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
           echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
-          echo "build date stamp: $BUILD_DATE"
+          echo "编译日期戳: $BUILD_DATE"
 
       - name: 应用 RCU/WLAN/SukiSU/SUSFS 修复补丁
         run: |
@@ -157,7 +157,7 @@ jobs:
                       s = s.replace('CONFIG_RCU_PANIC_ON_STALL=1',
                                     'CONFIG_RCU_PANIC_ON_STALL=0', 1)
                   elif 'CONFIG_RCU_PANIC_ON_STALL=0' not in s:
-                      print('[WARN] %s: CONFIG_RCU_PANIC_ON_STALL not found (skip)' % DEFCONFIG)
+                      print('[警告] %s: CONFIG_RCU_PANIC_ON_STALL not found (skip)' % DEFCONFIG)
           
                   # 1c) make sure KSU is built in (Kconfig default y, but be explicit)
                   if re.search(r'^# CONFIG_KSU is not set$', s, re.M):
@@ -205,9 +205,9 @@ jobs:
           
                   if s != orig:
                       open(DEFCONFIG, 'w', encoding='utf-8', newline='\n').write(s)
-                      print('[OK] %s: RCU 21->120, panic 1->0, CONFIG_KSU=y, SUSFS=y' % DEFCONFIG)
+                      print('[成功] %s: RCU 21->120, panic 1->0, CONFIG_KSU=y, SUSFS=y' % DEFCONFIG)
                   else:
-                      print('[SKIP] %s: already patched' % DEFCONFIG)
+                      print('[跳过] %s: already patched' % DEFCONFIG)
               except Exception as e:
                   errors.append('%s: %s' % (DEFCONFIG, e))
           
@@ -226,9 +226,9 @@ jobs:
                       errors.append('%s: CONFIG_LOCALVERSION line not found' % p)
                       return
                   open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                  print('[OK] %s: %s' % (p, new_line))
+                  print('[成功] %s: %s' % (p, new_line))
                   if not BUILD_DATE:
-                      print('[WARN] BUILD_DATE missing or malformed; used local date %s' % date)
+                      print('[警告] BUILD_DATE missing or malformed; used local date %s' % date)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -436,7 +436,7 @@ jobs:
               try:
                   s = open(p, encoding='utf-8').read()
                   if 'is_wlan_ce_irq' in s:
-                      print('[SKIP] %s: already patched' % p)
+                      print('[跳过] %s: already patched' % p)
                       return
                   for name, a in [('include', anchor_inc), ('helper', anchor_helper),
                                   ('__irq_set_affinity', anchor_set),
@@ -451,7 +451,7 @@ jobs:
                   s = s.replace(anchor_setup, inject_setup, 1)
                   s = s.replace(anchor_link, inject_link, 1)
                   open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                  print('[OK] %s: WLAN-CE spread over CPU0..CPU7 (__setup_irq + irq_set_affinity)' % p)
+                  print('[成功] %s: WLAN-CE spread over CPU0..CPU7 (__setup_irq + irq_set_affinity)' % p)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -466,12 +466,12 @@ jobs:
               )
               anchor_patch = 'patch -p1 < scope_min_manual_hooks_next.patch'
 
-              # [precheck] compile drivers/kernelsu alone right after defconfig.
+              # [预检查] compile drivers/kernelsu alone right after defconfig.
               anchor_defconfig = 'make ${args[@]} gauguin_kali_defconfig'
               precheck = (
                   anchor_defconfig + '\n'
                   '\n'
-                  '# [precheck] Building only drivers/kernelsu/ never produces the headers\n'
+                  '# [预检查] Building only drivers/kernelsu/ never produces the headers\n'
                   '# it needs. Kbuild owns them in three different places://n'                  '#   prepare            -> include/generated/{bounds,timeconst,asm-offsets}.h\n'                  '#   init/              -> include/generated/compile.h (init/Makefile)\n'                  '#   security/selinux/  -> flask.h / av_permissions.h (genheaders)\n'                  '# All three are cheap; the arm64 bulk compile is still skipped.\n'
                   '# timeconst.h, asm-offsets.h, ...) are never produced. Run `prepare`\n'
                   '# first - it builds the scripts/ host programs and writes every\n'
@@ -479,11 +479,11 @@ jobs:
                   'make ${args[@]} prepare\n'
                   'make ${args[@]} init/\n'                  'make ${args[@]} security/selinux/\n'
                   '\n'
-                  '# [precheck] Compile the KernelSU driver alone first: it is a unity build\n'
+                  '# [预检查] Compile the KernelSU driver alone first: it is a unity build\n'
                   '# that touches every kernel API SukiSU needs, so a version mismatch shows\n'
                   '# up in ~2 minutes instead of being buried in a 20-minute full build.\n'
                   '# The main build below reuses these objects.\n'
-                  'echo "=== [precheck] drivers/kernelsu ==="\n'
+                  'echo "=== [预检查] drivers/kernelsu ==="\n'
                   'if ! make ${args[@]} drivers/kernelsu/; then\n'
                   '\techo "::error::drivers/kernelsu failed to compile - see the errors above"\n'
                   '\techo "::error::this is NOT a WLAN/irq failure - see the errors above"\n'
@@ -499,7 +499,7 @@ jobs:
               # branch-head change cannot silently alter the driver mid-build.
               KSU_PIN = '4bec532dd447e2852aa8932afa768255350c103a'
               hardened = (
-                  f'# [SukiSU-Ultra] builtin branch pinned at {KSU_PIN}: LSM hook, no KPROBES, no manual-hook patch.\n'
+                  f'# [SukiSU-Nova] builtin branch pinned at {KSU_PIN}: LSM hook, no KPROBES, no manual-hook patch.\n'
                   f'KSU_PIN={KSU_PIN}\n'
                   '# Retry the setup.sh fetch: `curl | bash` under `set -euo pipefail`\n'
                   '# would otherwise abort the whole build on one network hiccup.\n'
@@ -522,18 +522,18 @@ jobs:
                   '\texit 1\n'
                   'fi\n'
                   '\n'
-                  '# [avc-spoof] SukiSU-Nova manager v3.0.0 probes feature id 10003\n'
+                  '# [AVC 伪装] SukiSU-Nova manager v3.0.0 probes feature id 10003\n'
                   '# (KSU_FEATURE_AVC_SPOOF) at startup; the builtin branch lacks the\n'
                   '# enum + handler, so the probe fails and the manager reports no\n'
                   '# kernel. Register a no-op handler to satisfy it.\n'
-                  'if [ -f fix_avc_spoof.patch ]; then\n'
-                  '\tpatch -p1 < fix_avc_spoof.patch\n'
+                  'if [ -f fixwifi/fix_avc_spoof.patch ]; then\n'
+                  '\tpatch -p1 < fixwifi/fix_avc_spoof.patch\n'
                   'else\n'
-                  '\techo "::error::fix_avc_spoof.patch missing from kernel tree"\n'
+                  '\techo "::error::fixwifi/fix_avc_spoof.patch missing from kernel tree"\n'
                   '\texit 1\n'
                   'fi\n'
                   '\n'
-                  '# [4.19 compat] <linux/static_call.h> appeared in 5.10 and does not exist\n'
+                  '# [4.19 兼容] <linux/static_call.h> appeared in 5.10 and does not exist\n'
                   '# in this tree. The driver only includes it, it never calls a static_call\n'
                   '# API, so guard the include by kernel version.\n'
                   'KSU_INC=KernelSU/kernel/kernel_includes.h\n'
@@ -548,7 +548,7 @@ jobs:
                   '\tfi\n'
                   'fi\n'
                   '\n'
-                  '# [4.19 compat] SukiSU v3.0.0 calls two newer-kernel APIs directly.\n'
+                  '# [4.19 兼容] SukiSU v3.0.0 calls two newer-kernel APIs directly.\n'
                   '# Switch them to the compat wrappers kernel_compat.h already provides,\n'
                   '# so 4.19 compiles without version #ifs and newer kernels are unchanged:\n'
                   '#   access_ok(addr, size)        -> ksu_access_ok(addr, size)\n'
@@ -588,7 +588,7 @@ jobs:
                   'else:\n'
                   '    print("[4.19 compat] event.c already compat")\n'
                   'PYEOF\n'
-                  '# [ksu-werror] A vendor 4.19 tree trips -Werror on things the driver legitimately\n'
+                  '# [ksu 告警] A vendor 4.19 tree trips -Werror on things the driver legitimately\n'
                   '# needs (missing prototypes for backported helpers, pointer-type differences\n'
                   '# between CAF and mainline). Relax exactly those four to warnings for the KSU\n'
                   '# driver only - anything genuinely missing still fails at link time with a\n'
@@ -617,7 +617,7 @@ jobs:
                   'grep -q \'ksu_access_ok(u64_to_user_ptr(cmd.result_code)\' KernelSU/kernel/extension/kpm/kpm.c\n'
                   'grep -q \'ksu_strncpy_from_user_nofault(arg,\' KernelSU/kernel/sulog/event.c\n'
                   '\n'
-                  '# [no-susfs] preinit/ objects belong to the SUSFS path. With\n'
+                  '# [无 SUSFS] preinit/ objects belong to the SUSFS path. With\n'
                   '# CONFIG_KSU_SUSFS=n, ksu_main.c unity-includes preinit/common/preinit.c,\n'
                   '# which defines the same ksu_preinit_init() -> duplicate symbol at link.\n'
                   'python3 - <<\'PYEOF\'\n'
@@ -648,7 +648,7 @@ jobs:
               susfs_apply = (
                   '\n'
                   '# [SUSFS v2.4.0] Apply kernel-side SUSFS patch.\n'
-                  'SUSFS_PATCH=susfs_gauguin.patch\n'
+                  'SUSFS_PATCH=fixwifi/susfs_gauguin.patch\n'
                   'if [ -f include/linux/susfs.h ] && grep -q SUSFS_VERSION include/linux/susfs.h; then\n'
                   '\techo "[SUSFS] kernel patch already applied, skip"\n'
                   'else\n'
@@ -682,7 +682,7 @@ jobs:
                   '\texit 1\n'
                   'fi\n'
                   '\n'
-                  '# [SUSFS fixup] fs/stat.c calls susfs_is_current_app_uid(), which is a\n'
+                  '# [SUSFS 修复] fs/stat.c calls susfs_is_current_app_uid(), which is a\n'
                   '# static inline living in <linux/susfs_def.h>. The upstream port adds the\n'
                   '# two externs it needs but never that include -- unlike its siblings\n'
                   '# fs/notify/fdinfo.c, fs/proc/fd.c and fs/statfs.c, which all include the\n'
@@ -714,26 +714,26 @@ jobs:
               # and add a self-contained fallback that writes the patch from an inline
               # heredoc if the fork tree does not ship it.
               patch_replacement = (
-                  '# [manual-hooks] REQUIRED for SUSFS=y: injects ksu_handle_sys_reboot()\n'
+                  '# [手动钩子] REQUIRED for SUSFS=y: injects ksu_handle_sys_reboot()\n'
                   '# (manager probes the driver via sys_reboot when the LSM fd hook is off)\n'
                   '# plus input/exec/read hooks. Patch file ships in the repo root.\n'
-                  'if [ ! -s manual_hooks.patch ]; then\n'
-                  '\techo "::error::manual_hooks.patch missing from kernel tree"\n'
+                  'if [ ! -s fixwifi/manual_hooks.patch ]; then\n'
+                  '\techo "::error::fixwifi/manual_hooks.patch missing from kernel tree"\n'
                   '\texit 1\n'
                   'fi\n'
-                  'patch -p1 < manual_hooks.patch\n'
-                  '# [KSU SUSFS ABI fix] ksu_handle_faccessat/stat take user pointers.\n'
-                  'if [ ! -s fix_ksu_susfs_abi.patch ]; then\n'
-                  '\techo "::error::fix_ksu_susfs_abi.patch missing from kernel tree"\n'
+                  'patch -p1 < fixwifi/manual_hooks.patch\n'
+                  '# [KSU SUSFS ABI 修复] ksu_handle_faccessat/stat take user pointers.\n'
+                  'if [ ! -s fixwifi/fix_ksu_susfs_abi.patch ]; then\n'
+                  '\techo "::error::fixwifi/fix_ksu_susfs_abi.patch missing from kernel tree"\n'
                   '\texit 1\n'
                   'fi\n'
-                  'patch -p1 < fix_ksu_susfs_abi.patch'
+                  'patch -p1 < fixwifi/fix_ksu_susfs_abi.patch'
               )
           
               try:
                   s = open(p, encoding='utf-8').read()
                   if 'SukiSU-Ultra] builtin branch' in s:
-                      print('[SKIP] %s: already switched to SukiSU-Ultra' % p)
+                      print('[跳过] %s: already switched to SukiSU-Ultra' % p)
                       return
                   changed = False
                   if anchor_curl in s:
@@ -745,20 +745,20 @@ jobs:
                   if anchor_patch in s:
                       s = s.replace(anchor_patch, patch_replacement, 1)
                       changed = True
-                      print('[OK] %s: manual-hook patch kept + guarded (required for SUSFS=y)' % p)
+                      print('[成功] %s: manual-hook patch kept + guarded (required for SUSFS=y)' % p)
                   else:
                       errors.append('%s: manual-hook patch line not found (driver will be undetectable)' % p)
           
                   if anchor_defconfig in s and 'drivers/kernelsu/' not in s:
                       s = s.replace(anchor_defconfig, precheck, 1)
                       changed = True
-                      print('[OK] %s: KSU precheck before the full build' % p)
+                      print('[成功] %s: KSU precheck before the full build' % p)
                   else:
                       errors.append('%s: defconfig make line not found' % p)
 
                   if changed:
                       open(p, 'w', encoding='utf-8', newline='\n').write(s)
-                      print('[OK] %s: SukiSU-Ultra builtin + manual-hook patch retained' % p)
+                      print('[成功] %s: SukiSU-Ultra builtin + manual-hook patch retained' % p)
               except Exception as e:
                   errors.append('%s: %s' % (p, e))
           
@@ -775,12 +775,12 @@ jobs:
               sys.exit(1)
           print('\n[ALL PATCHES APPLIED]')
           APPLY_FIX_EOF
-          # SUSFS patch is shipped as susfs_gauguin.patch in the repo root
+          # SUSFS patch is shipped as fixwifi/susfs_gauguin.patch in the repo root
           # (no longer inlined here).
           test -s /tmp/apply_fix.py
-          test -s /tmp/susfs_gauguin.patch
-          echo "apply_fix.py bytes: $(stat -c%s /tmp/apply_fix.py)"
-          echo "SUSFS patch bytes: $(stat -c%s /tmp/susfs_gauguin.patch)"
+          test -s fixwifi/susfs_gauguin.patch
+          echo "apply_fix.py 字节: $(stat -c%s /tmp/apply_fix.py)"
+          echo "SUSFS 补丁字节: $(stat -c%s fixwifi/susfs_gauguin.patch)"
           python3 /tmp/apply_fix.py
 
       - name: 验证补丁已生效
@@ -811,7 +811,7 @@ jobs:
           grep -q 'ksu_access_ok(u64_to_user_ptr(cmd.result_code)' build.sh
           grep -q 'ksu_strncpy_from_user_nofault(arg,' build.sh
           grep -q 'preinit/preinit.o preinit/blob.o' build.sh
-          grep -q 'SUSFS_PATCH=susfs_gauguin.patch' build.sh
+          grep -q 'SUSFS_PATCH=fixwifi/susfs_gauguin.patch' build.sh
           grep -q 'patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH"' build.sh
           grep -q 'SUSFS_VERSION "v2.4.0"' build.sh
           grep -q 'SUSFS fixup' build.sh
@@ -826,8 +826,8 @@ jobs:
             echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
             exit 1
           fi
-          grep -q 'patch -p1 < manual_hooks.patch' build.sh
-          grep -q 'manual_hooks.patch missing from kernel tree' build.sh
+          grep -q 'patch -p1 < fixwifi/manual_hooks.patch' build.sh
+          grep -q 'fixwifi/manual_hooks.patch missing from kernel tree' build.sh
           echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
           if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
             echo '::error::old KernelSU-Next setup.sh still active'
