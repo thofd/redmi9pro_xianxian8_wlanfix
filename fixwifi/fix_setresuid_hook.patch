@@ -1,0 +1,20 @@
+diff --git a/kernel/sys.c b/kernel/sys.c
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -636,6 +636,15 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
+  * and suid.  This allows you to implement the 4.4 compatible seteuid().
+  */
+ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+ {
++#ifdef CONFIG_KSU
++	/* SUSFS mode compiles out the task_fix_setuid LSM hook, which is where
++	 * KernelSU normally installs the manager fd and lifts seccomp during
++	 * zygote fork. Re-inject the SUSFS setresuid path here so the manager
++	 * gets its driver fd (otherwise: "driver install syscall blocked by
++	 * seccomp" and the manager reports "kernel not detected"). */
++	extern void ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
++	ksu_handle_setresuid(ruid, euid, suid);
++#endif
+ 	struct user_namespace *ns = current_user_ns();
+ 	const struct cred *old;
+ 	struct cred *new;
