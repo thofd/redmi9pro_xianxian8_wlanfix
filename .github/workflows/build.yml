@@ -1,5 +1,33 @@
 name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
 
+# ============================================================================
+# 编译说明（以备下次编译参考）
+#
+# 方案：SukiSU-Nova 旧架构（builtin 分支，固定 commit 4bec532dd447e2852aa8932afa768255350c103a）
+#       + SUSFS v2.4.0 + RCU 放宽 + WLAN-CE 中断分散到 CPU0-7
+#
+# fixwifi/ 目录说明（补丁全部集中在这里，build.yml 内不再内嵌任何补丁内容）：
+#   fixwifi/susfs_gauguin.patch    SUSFS v2.4.0 内核侧补丁（4.19 移植版）
+#                                 → 应用后产生 fs/susfs.c、include/linux/susfs.h、include/linux/susfs_def.h
+#   fixwifi/manual_hooks.patch    手动钩子：注入 ksu_handle_sys_reboot() 等
+#                                 → SUSFS=y 时 LSM 的 task_fix_setuid 被编译掉，
+#                                   管理器探测驱动全靠这组钩子，缺了管理器会显示"未检测到内核"
+#   fixwifi/fix_avc_spoof.patch   补 KSU_FEATURE_AVC_SPOOF(10003) 枚举与 no-op handler
+#                                 → SukiSU-Nova 管理器 v3.0.0 启动时探测该 feature，缺了同样报"未检测到内核"
+#   fixwifi/fix_ksu_susfs_abi.patch 修 ksu_handle_faccessat/stat 的用户指针 ABI
+#                                 → 不修会在开机阶段引用 /dev/urandom 用户地址而 panic（循环重启）
+#
+# 已废弃（当前方案不启用，仅作备用保留在 fixwifi/）：
+#   fixwifi/fix_selinux_bootstrap.patch
+#                                 只对 builtin-new(5a3ec414) 有意义（补 SELinux bootstrap），
+#                                 该路线因启动卡死已放弃；改用旧架构 4bec532 时不要应用它。
+#
+# 产物：out/xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.zip  （AnyKernel3 卡刷包）
+#       out/xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.img  （fastboot 可刷的 boot.img）
+#       手刷 boot.img 时必须同时刷 vbmeta（fastboot --disable-verity --disable-verification flash vbmeta），
+#       否则会循环重启。
+# ============================================================================
+
 on:
   workflow_dispatch:
     inputs:
@@ -101,8 +129,10 @@ jobs:
                - setup.sh: KernelSU-Next/next `legacy` -> SukiSU-Nova `builtin`
                  (builtin branch uses LSM hooks: no KPROBES needed, CONFIG_SECURITY=y
                   already present in this kernel)
-               - KEEP the manual-hook patch (scope_min_manual_hooks_next.patch). It is
-                 REQUIRED even on the LSM/builtin branch: with CONFIG_KSU_SUSFS=y the
+               - KEEP the manual-hook patch. The stock build.sh references it as
+                 `scope_min_manual_hooks_next.patch` (that is the anchor this
+                 script looks for); it is replaced here by fixwifi/manual_hooks.patch.
+                 It is REQUIRED even on the LSM/builtin branch: with CONFIG_KSU_SUSFS=y the
                  LSM hook `task_fix_setuid` (which installs the manager fd) is compiled
                  OUT by `#ifndef CONFIG_KSU_SUSFS`, so fd installation + driver probing
                  depend entirely on ksu_handle_sys_reboot() injected into kernel/reboot.c
@@ -466,6 +496,8 @@ jobs:
                   'KernelSU-Next/next/kernel/setup.sh" | bash -s legacy'
               )
               anchor_patch = 'patch -p1 < scope_min_manual_hooks_next.patch'
+              # NOTE: 这是仓库原始 build.sh 里的字面量，只作定位锚点用；
+              # 替换后 build.sh 里实际执行的是 fixwifi/manual_hooks.patch。
 
               # [预检查] compile drivers/kernelsu alone right after defconfig.
               anchor_defconfig = 'make ${args[@]} gauguin_kali_defconfig'
