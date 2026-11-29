@@ -765,7 +765,17 @@ jobs:
                   '\techo "::error::scope_min_manual_hooks_next.patch missing from kernel tree"\n'
                   '\texit 1\n'
                   'fi\n'
-                  'patch -p1 < scope_min_manual_hooks_next.patch'
+                  'patch -p1 < scope_min_manual_hooks_next.patch\n'
+                  '# [KSU SUSFS ABI fix] ksu_handle_faccessat/stat are hooked at the\n'
+                  '# syscall entry where `filename` is still a __user pointer, but the\n'
+                  '# SUSFS build declares them as `struct filename **`; (*filename)->name\n'
+                  '# then dereferences the user string address -> panic at boot\n'
+                  '# ("/dev/urandom").  This patch makes both helpers take user pointers.\n'
+                  'if [ ! -s fix_ksu_susfs_abi.patch ]; then\n'
+                  '\techo "::error::fix_ksu_susfs_abi.patch missing from kernel tree"\n'
+                  '\texit 1\n'
+                  'fi\n'
+                  'patch -p1 < fix_ksu_susfs_abi.patch'
               )
           
               try:
