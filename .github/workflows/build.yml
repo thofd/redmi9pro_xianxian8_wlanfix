@@ -767,6 +767,22 @@ jobs:
                   'fi\n'
                   'patch -p1 < fixwifi/fix_ksu_susfs_abi.patch'
               )
+              
+              # [DTB 顺序] 机型 DTB 必须排在平台 DTB 前面（与原厂 boot.img 一致）。
+              # build.sh 用 `cat $(find ...)` 拼接多个 DTB，find 的遍历顺序不保证，
+              # 顺序反了 bootloader 会把平台基础树（Lagoon SoC）交给内核，
+              # 机型专属节点（触摸/摄像头/马达/指纹）会缺失。
+              anchor_dtb = 'cat $(find out/arch/arm64/boot/dts/vendor/qcom/ -type f -name "*.dtb") > AnyKernel3/dtb'
+              dtb_order = (
+                  anchor_dtb + '\n'
+                  '# [DTB 顺序] 机型 DTB 在前、平台 DTB 在后（对齐原厂 boot.img 的排列）。\n'
+                  '# 只重排不改动字节，dtb_size 与分段边界保持不变。\n'
+                  'if [ ! -s fixwifi/fix_dtb_order.py ]; then\n'
+                  '\techo "::error::fixwifi/fix_dtb_order.py missing from kernel tree"\n'
+                  '\texit 1\n'
+                  'fi\n'
+                  'python3 fixwifi/fix_dtb_order.py AnyKernel3/dtb'
+              )
           
               try:
                   s = open(p, encoding='utf-8').read()
@@ -793,6 +809,13 @@ jobs:
                       print('[成功] %s: KSU precheck before the full build' % p)
                   else:
                       errors.append('%s: defconfig make line not found' % p)
+
+                  if anchor_dtb in s:
+                      s = s.replace(anchor_dtb, dtb_order, 1)
+                      changed = True
+                      print('[成功] %s: DTB 顺序修正已注入' % p)
+                  else:
+                      errors.append('%s: dtb cat line not found (DTB order may be wrong)' % p)
 
                   if changed:
                       open(p, 'w', encoding='utf-8', newline='\n').write(s)
@@ -866,6 +889,8 @@ jobs:
           fi
           grep -q 'patch -p1 < fixwifi/manual_hooks.patch' build.sh
           grep -q 'fixwifi/manual_hooks.patch missing from kernel tree' build.sh
+          grep -q 'fix_dtb_order.py' build.sh
+          grep -q 'python3 fixwifi/fix_dtb_order.py AnyKernel3/dtb' build.sh
           echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
           if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
             echo '::error::old KernelSU-Next setup.sh still active'
@@ -949,6 +974,15 @@ jobs:
           out += img + b'\0' * (al(len(img)) - len(img))
           out += ramdisk + b'\0' * (al(len(ramdisk)) - len(ramdisk))
           out += dtb + b'\0' * (al(len(dtb)) - len(dtb))
+          # 校验 DTB 段顺序：第一个 DTB 必须是机型 dtb（Gauguin / qcom,qrd）。
+          # 顺序反了 bootloader 会把平台基础树交给内核，机型节点会缺失。
+          magic = b'\xd0\x0d\xfe\xed'
+          p = dtb.find(magic)
+          total = struct.unpack_from('>I', dtb, p + 4)[0] if p >= 0 else 0
+          first = dtb[p:p + total] if p >= 0 else b''
+          if p != 0 or b'qcom,qrd' not in first:
+              raise SystemExit('::error::DTB 顺序错误：第一个 DTB 不是机型 dtb（缺 qcom,qrd）')
+          print('[img] dtb 段首个 DTB = 机型 dtb, 大小', total)
           open('out/kernel.img', 'wb').write(out)
           print('[img] boot.img built:', len(out), 'bytes')
           IMG_PYEOF
