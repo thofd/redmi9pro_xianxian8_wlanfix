@@ -473,12 +473,17 @@ jobs:
                   anchor_defconfig + '\n'
                   '\n'
                   '# [预检查] Building only drivers/kernelsu/ never produces the headers\n'
-                  '# it needs. Kbuild owns them in three different places://n'                  '#   prepare            -> include/generated/{bounds,timeconst,asm-offsets}.h\n'                  '#   init/              -> include/generated/compile.h (init/Makefile)\n'                  '#   security/selinux/  -> flask.h / av_permissions.h (genheaders)\n'                  '# All three are cheap; the arm64 bulk compile is still skipped.\n'
+                  '# it needs. Kbuild owns them in three different places:\n'
+                  '#   prepare            -> include/generated/{bounds,timeconst,asm-offsets}.h\n'
+                  '#   init/              -> include/generated/compile.h (init/Makefile)\n'
+                  '#   security/selinux/  -> flask.h / av_permissions.h (genheaders)\n'
+                  '# All three are cheap; the arm64 bulk compile is still skipped.\n'
                   '# timeconst.h, asm-offsets.h, ...) are never produced. Run `prepare`\n'
                   '# first - it builds the scripts/ host programs and writes every\n'
                   '# include/generated/ header without starting the arm64 compile.\n'
                   'make ${args[@]} prepare\n'
-                  'make ${args[@]} init/\n'                  'make ${args[@]} security/selinux/\n'
+                  'make ${args[@]} init/\n'
+                  'make ${args[@]} security/selinux/\n'
                   '\n'
                   '# [预检查] Compile the KernelSU driver alone first: it is a unity build\n'
                   '# that touches every kernel API SukiSU needs, so a version mismatch shows\n'
@@ -733,8 +738,8 @@ jobs:
           
               try:
                   s = open(p, encoding='utf-8').read()
-                  if 'SukiSU-Ultra] builtin branch' in s:
-                      print('[跳过] %s: already switched to SukiSU-Ultra' % p)
+                  if 'SukiSU-Nova] builtin branch' in s:
+                      print('[跳过] %s: already switched to SukiSU-Nova' % p)
                       return
                   changed = False
                   if anchor_curl in s:
@@ -803,8 +808,8 @@ jobs:
           grep -q 'WLAN_CE_CPU_MAX 8' kernel/irq/manage.c
           grep -q 'idx < 0 ? 0 : idx' kernel/irq/manage.c
           grep -q 'for_each_online_cpu(cpu) {' kernel/irq/manage.c
-          echo "=== build.sh (SukiSU-Ultra + SUSFS) ==="
-          grep -q 'SukiSU-Ultra] builtin branch pinned at' build.sh
+          echo "=== build.sh (SukiSU-Nova + SUSFS) ==="
+          grep -q 'SukiSU-Nova] builtin branch pinned at' build.sh
           grep -q 'KSU_PIN=4bec532dd447e2852aa8932afa768255350c103a' build.sh
           grep -q 'sh /tmp/sukisu_setup.sh "$KSU_PIN"' build.sh
           grep -q 'pinned commit mismatch' build.sh
@@ -815,7 +820,7 @@ jobs:
           grep -q 'SUSFS_PATCH=fixwifi/susfs_gauguin.patch' build.sh
           grep -q 'patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH"' build.sh
           grep -q 'SUSFS_VERSION "v2.4.0"' build.sh
-          grep -q 'SUSFS fixup' build.sh
+          grep -q 'susfs-fixup' build.sh
           grep -q 'Wno-error=incompatible-pointer-types' build.sh
           grep -q 'drivers/kernelsu failed to compile' build.sh
           grep -Fq 'make ${args[@]} prepare' build.sh
