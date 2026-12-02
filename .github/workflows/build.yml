@@ -35,6 +35,9 @@ name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
 #       out/xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.img  （fastboot 可刷的 boot.img）
 #       手刷 boot.img 时必须同时刷 vbmeta（fastboot --disable-verity --disable-verification flash vbmeta），
 #       否则会循环重启。
+#       AK3 卡刷包在打包后会被剔除 dtbo.img：AK3 的 write_boot() 见包内有 dtbo 就写 dtbo 分区，
+#       而编译产出的 dtbo overlay 参数与原厂不一致，会让 MIUI 通知栏下拉面板变小。
+#       剔除后 flash_generic dtbo 自动跳过，卡刷只更新 boot 分区。
 # ============================================================================
 
 on:
@@ -219,6 +222,58 @@ jobs:
           fi
           echo "=== SUSFS object built and linked, no rejects ==="
 
+      - name: 从 AK3 卡刷包中移除 dtbo.img
+        run: |
+          set -e
+          # 背景：AK3 的 write_boot() 会依次执行 flash_boot / flash_generic dtbo，
+          #       只要包内存在 dtbo.img 就会写进 dtbo 分区（见 tools/ak3-core.sh）。
+          #       编译产出的 dtbo 只有 1 个 overlay，且面板物理尺寸、smart-fps、
+          #       qsync 等参数与原厂 19 个 overlay 不一致，刷入后 MIUI 会把
+          #       通知栏下拉面板画小。把 dtbo.img 从卡刷包里剔除后，
+          #       flash_generic dtbo 找不到文件会整段跳过，原机 dtbo 一个字节不动。
+          # 范围：只改 out/kernel.zip；AnyKernel3/dtbo.img 保留（boot.img 组装不依赖它）。
+          python3 - <<'PY'
+          import os, shutil, subprocess, sys, zipfile
+
+          ZIP = 'out/kernel.zip'
+          TARGET = 'dtbo.img'
+
+          # 1) 优先用 zip -d 原地删除（保留其它条目的压缩方式与时间戳）
+          try:
+              subprocess.run(['zip', '-d', ZIP, TARGET], check=False,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          except FileNotFoundError:
+              print('[dtbo] 未找到 zip 命令，改用 Python 重写')
+
+          # 2) 兜底：若条目仍在（无 zip 命令 / 条目带子目录），重写整个包
+          with zipfile.ZipFile(ZIP) as z:
+              names = z.namelist()
+          if any(os.path.basename(n).lower() == TARGET for n in names):
+              tmp = ZIP + '.tmp'
+              with zipfile.ZipFile(ZIP) as zin, \
+                   zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      if os.path.basename(item.filename).lower() == TARGET:
+                          continue
+                      zout.writestr(item, zin.read(item.filename))
+              shutil.move(tmp, ZIP)
+              print('[dtbo] 已通过重写方式移除')
+
+          # 3) 校验：dtbo 已不存在 + AK3 必需条目完好 + 包体完整
+          with zipfile.ZipFile(ZIP) as z:
+              names = z.namelist()
+              bad = z.testzip()
+          if any(os.path.basename(n).lower() == TARGET for n in names):
+              sys.exit('::error::dtbo.img 仍存在于 AK3 包中')
+          for must in ('anykernel.sh', 'Image', 'dtb',
+                       'META-INF/com/google/android/update-binary'):
+              if must not in names:
+                  sys.exit('::error::AK3 包缺少必需条目: ' + must)
+          if bad is not None:
+              sys.exit('::error::AK3 包损坏，首个坏条目: ' + bad)
+          print('[dtbo] 已移除，AK3 剩余条目 %d 个，包体完整' % len(names))
+          PY
+
       - name: 产物加日期戳 + 生成 boot.img
         run: |
           set -e
@@ -259,6 +314,7 @@ jobs:
 
           内核：4.19.272-xiaoxian-SukiSU-${BUILD_DATE}
           方案：SukiSU-Nova builtin(4bec532) + SUSFS v2.4.0 + RCU 放宽 + WLAN-CE 中断分散 CPU0-7 + setresuid hook
+          AK3 卡刷包已剔除 dtbo.img：卡刷只写 boot 分区，不会覆盖原机 dtbo（不会再出现下拉通知栏变小）。
           刷 boot.img 时请同时刷 vbmeta：fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img
           NOTES_EOF
           gh release create "$TAG" \
