@@ -1,0 +1,4 @@
+# netmgrd 指纹基线（MIUI 12.5 / gauguin / 4.19.272-xiaoxian）
+# 格式：<sha256>  <file>  <role>
+fe4de6e60219f47dc45d26f7d6d6e48d4f3b0fd9539c52a89954cb5a9cc8c42f  /vendor/bin/netmgrd   stock
+109d8323b22a8353011e5c6813cb3573f14cae24e83c204666611d4c2bd90fba  netmgrd               patched

@@ -1,0 +1,59 @@
+#!/sbin/sh
+# netmgrd 指针 Tag 崩溃修复 —— 通用安装器
+#   Magisk 环境：交给 install_module 处理（会执行 customize.sh、处理权限与禁用旧版）
+#   其他环境（TWRP 等无 Magisk）：直接解压到 /data/adb/modules/netmgrd_tagfix
+# KernelSU 不走本文件，由 ksud 解析 module.prop + 执行 customize.sh 完成安装。
+
+umask 022
+
+OUTFD=$2
+ZIPFILE=$3
+
+ui_print() {
+  if [ "$OUTFD" ]; then
+    echo "ui_print $1
+      ui_print" >> /proc/self/fd/$OUTFD 2>/dev/null
+  else
+    echo "$1"
+  fi
+}
+
+mount /data 2>/dev/null
+
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+  . /data/adb/magisk/util_functions.sh
+  if [ "$MAGISK_VER_CODE" ] && [ "$MAGISK_VER_CODE" -lt 20400 ]; then
+    ui_print "需要 Magisk v20.4 及以上"
+    exit 1
+  fi
+  install_module
+  exit 0
+fi
+
+MODID=netmgrd_tagfix
+DEST=/data/adb/modules/$MODID
+
+ui_print "未检测到 Magisk，使用通用安装方式"
+
+if [ ! -f "$ZIPFILE" ]; then
+  ui_print "找不到安装包：$ZIPFILE"
+  exit 1
+fi
+
+rm -rf "$DEST"
+mkdir -p "$DEST"
+unzip -o "$ZIPFILE" -d "$DEST" -x 'META-INF/*' >/dev/null 2>&1
+
+if [ $? -ne 0 ] || [ ! -f "$DEST/module.prop" ]; then
+  ui_print "解压失败，中止"
+  rm -rf "$DEST"
+  exit 1
+fi
+
+chmod 755 "$DEST/post-fs-data.sh" "$DEST/uninstall.sh" 2>/dev/null
+chmod 644 "$DEST/module.prop" "$DEST/netmgrd" 2>/dev/null
+rm -f "$DEST/customize.sh"
+touch "$DEST/update"
+
+ui_print "已安装到 $DEST，重启后生效"
+exit 0
