@@ -1,4 +1,4 @@
-name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
+name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN bak)
 
 # ============================================================================
 # 编译说明（以备下次编译参考）
