@@ -1,0 +1,519 @@
+name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
+
+# ============================================================================
+# 编译说明（以备下次编译参考）
+#
+# 方案：SukiSU-Nova 旧架构（builtin 分支，固定 commit 4bec532dd447e2852aa8932afa768255350c103a）
+#       + SUSFS v2.4.0 + RCU 放宽 + WLAN-CE 中断分散到 CPU0-7
+#
+# fixwifi/ 目录说明（补丁与脚本全部集中在这里，build.yml 内不再内嵌任何补丁内容）：
+#   fixwifi/apply_fix.py      defconfig / manage.c / build.sh 的修复注入脚本（原 build.yml 内联）
+#   fixwifi/make_boot_img.py  从模板组装 fastboot boot.img 并校验 DTB 顺序（原 build.yml 内联）
+#   fixwifi/susfs_gauguin.patch    SUSFS v2.4.0 内核侧补丁（4.19 移植版）
+#                                 → 应用后产生 fs/susfs.c、include/linux/susfs.h、include/linux/susfs_def.h
+#   fixwifi/manual_hooks.patch    手动钩子：注入 ksu_handle_sys_reboot() 等
+#                                 → SUSFS=y 时 LSM 的 task_fix_setuid 被编译掉，
+#                                   管理器探测驱动全靠这组钩子，缺了管理器会显示"未检测到内核"
+#                                   注意：这组钩子缺 setresuid，必须配合 fix_setresuid_hook.patch
+#   fixwifi/fix_setresuid_hook.patch 在 __sys_setresuid() 注入 ksu_handle_setresuid()
+#                                 → 关键！logcat 实证：管理器 Seccomp=2，"driver install syscall
+#                                   blocked by seccomp"。SUSFS 模式下 fd 安装+解除 seccomp 走
+#                                   ksu_handle_setresuid()（zygote fork app 时触发），LSM hook
+#                                   被编译掉后只剩这条路径；缺了它管理器永远拿不到驱动 fd，
+#                                   显示"未安装/未检测到内核/预览模式"
+#   fixwifi/fix_avc_spoof.patch   补 KSU_FEATURE_AVC_SPOOF(10003) 枚举与 no-op handler
+#                                 → SukiSU-Nova 管理器 v3.0.0 启动时探测该 feature，缺了同样报"未检测到内核"
+#   fixwifi/fix_ksu_susfs_abi.patch 修 ksu_handle_faccessat/stat 的用户指针 ABI
+#                                 → 不修会在开机阶段引用 /dev/urandom 用户地址而 panic（循环重启）
+#
+# 已废弃（当前方案不启用，仅作备用保留在 fixwifi/）：
+#   fixwifi/fix_selinux_bootstrap.patch
+#                                 只对 builtin-new(5a3ec414) 有意义（补 SELinux bootstrap），
+#                                 该路线因启动卡死已放弃；改用旧架构 4bec532 时不要应用它。
+#
+# 产物：out/xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.zip  （AnyKernel3 卡刷包）
+#       out/xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.img  （fastboot 可刷的 boot.img）
+#       手刷 boot.img 时必须同时刷 vbmeta（fastboot --disable-verity --disable-verification flash vbmeta），
+#       否则会循环重启。
+#       AK3 卡刷包在打包后会被剔除 dtbo.img：AK3 的 write_boot() 见包内有 dtbo 就写 dtbo 分区，
+#       而编译产出的 dtbo overlay 参数与原厂不一致，会让 MIUI 通知栏下拉面板变小。
+#       剔除后 flash_generic dtbo 自动跳过，卡刷只更新 boot 分区。
+#
+# netmgrd 修复模块（netmgrd_fix/）：
+#   netmgr_sm_modem_disconnected_in_inited 对已截断的 tag 指针调 ds_free，触发 scudo SIGABRT，
+#   进而引发重启。netmgrd 在 /vendor 分区，内核产物刷不到，只能靠 KernelSU 模块 bind mount。
+#   本 workflow 会把它打成标准模块 zip 并塞进 AnyKernel3/，随内核包一起发出：
+#     - 刷内核时 anykernel.sh 检测到 /data/adb/ksud 就自动装/更新模块
+#     - 同时作为独立产物 out/netmgrd_tagfix-<ver>.zip 上传，可手动安装
+#   重刷系统 / wipe data 后，只要再刷一次内核，修复就回来了。
+#
+# 加速策略（GitHub 托管 runner 每次都是全新虚拟机，真正的"断点续编"只能靠 ccache）：
+#   llvm14/          actions/cache 缓存，命中后跳过 450MB 下载 + 解压
+#   ~/apt-archives   actions/cache 缓存 deb，命中后 apt-get 不再下载
+#   ~/.ccache        actions/cache/restore 恢复，构建步骤用 if: always() 保存，
+#                    所以编译中途失败用的缓存也会落盘，下次运行只重编改动的文件，
+#                    等效于"从出错的地方继续编译"
+#   想彻底重编：把 CACHE_VERSION 改成 v2，或手动 Run workflow 时勾选 cold_build
+# ============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      manager_package:
+        description: 'SukiSU manager package name'
+        required: true
+        default: 'com.sukisu.nova'
+        type: choice
+        options:
+          - com.sukisu.nova
+          - com.sukisu.ultra
+      cold_build:
+        description: '忽略所有缓存，完全从零编译（排查缓存问题时用）'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    # NOTE: keep 22.04 on purpose. The bundled clang-14 package below is the
+    # rhel-8.4 build, which links against libtinfo.so.5. Ubuntu 24.04 dropped
+    # libtinfo5, so switching the runner to 24.04 breaks clang out of the box.
+    timeout-minutes: 240
+
+    # 缓存版本号：需要让全部缓存失效时改这里（v1 -> v2）
+    env:
+      CACHE_VERSION: v1
+
+    steps:
+      - name: 检查储存库
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 恢复 ccache
+        if: inputs.cold_build != true
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ env.CACHE_VERSION }}-
+
+      - name: 恢复 apt 包缓存
+        if: inputs.cold_build != true
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-${{ runner.os }}-${{ env.CACHE_VERSION }}
+
+      - name: 释放磁盘空间
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/phantomjs 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: 安装依赖
+        run: |
+          set -e
+          # 先把上次缓存的 deb 放回 apt 归档目录，apt-get 就不会再下载
+          sudo mkdir -p /var/cache/apt/archives
+          if compgen -G "$HOME/apt-archives/*.deb" > /dev/null; then
+            echo "复用 apt 缓存: $(ls "$HOME"/apt-archives/*.deb | wc -l) 个 deb"
+            sudo cp -n "$HOME"/apt-archives/*.deb /var/cache/apt/archives/ || true
+          else
+            echo "无 apt 缓存，本次全量下载"
+          fi
+          sudo apt-get update
+          sudo apt-get install -y curl bison flex make binutils dwarves git lld pahole zip perl gcc python3 python-is-python3 bc libssl-dev libelf-dev device-tree-compiler kmod binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi coccinelle libtinfo5 ccache
+          # 回存本次用到的 deb，供下次运行复用
+          mkdir -p "$HOME/apt-archives"
+          cp -n /var/cache/apt/archives/*.deb "$HOME/apt-archives/" 2>/dev/null || true
+          echo "本地 deb 已缓存: $(ls "$HOME"/apt-archives/*.deb 2>/dev/null | wc -l) 个"
+          ccache --version | head -1
+
+      - name: 恢复 LLVM 缓存
+        if: inputs.cold_build != true
+        id: llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: llvm14
+          key: llvm-14.0.6-rhel84-${{ runner.os }}-${{ env.CACHE_VERSION }}
+
+      - name: 下载llvm
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          for i in 1 2 3 4 5; do
+            if wget -q --tries=3 --timeout=60 https://github.com/llvm/llvm-project/releases/download/llvmorg-14.0.6/clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz; then
+              break
+            fi
+            echo "llvm 下载失败 (attempt $i/5), retrying..."
+            rm -f clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
+            sleep 10
+          done
+          tar -xf clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
+          rm -f clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4.tar.xz
+          mv clang+llvm-14.0.6-x86_64-linux-gnu-rhel-8.4 llvm14
+
+      - name: clang 自检
+        run: |
+          set -e
+          test -x llvm14/bin/clang
+          ./llvm14/bin/clang --version | head -3
+
+      - name: 生成日期戳
+        run: |
+          set -e
+          BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
+          echo "BUILD_DATE=$BUILD_DATE" >> "$GITHUB_ENV"
+          echo "编译日期戳: $BUILD_DATE"
+
+      - name: 应用 RCU/WLAN/SukiSU/SUSFS 修复补丁
+        run: |
+          set -e
+          # 补丁逻辑已独立为 fixwifi/apply_fix.py（build.yml 不再内嵌脚本）。
+          test -s fixwifi/apply_fix.py
+          test -s fixwifi/susfs_gauguin.patch
+          echo "补丁脚本字节: $(stat -c%s fixwifi/apply_fix.py)"
+          echo "SUSFS 补丁字节: $(stat -c%s fixwifi/susfs_gauguin.patch)"
+          python3 fixwifi/apply_fix.py
+
+
+      - name: 验证补丁已生效
+        run: |
+          set -e
+          echo "=== defconfig ==="
+          grep -E '^CONFIG_LOCALVERSION=|^CONFIG_KSU=y|^CONFIG_RCU_CPU_STALL_TIMEOUT=|^CONFIG_RCU_PANIC_ON_STALL=|^CONFIG_KSU_SUSFS' arch/arm64/configs/gauguin_kali_defconfig
+          grep -q '^CONFIG_RCU_CPU_STALL_TIMEOUT=120$' arch/arm64/configs/gauguin_kali_defconfig
+          grep -q '^CONFIG_RCU_PANIC_ON_STALL=0$' arch/arm64/configs/gauguin_kali_defconfig
+          grep -q '^CONFIG_KSU=y$' arch/arm64/configs/gauguin_kali_defconfig
+          grep -q '^CONFIG_KSU_SUSFS=y$' arch/arm64/configs/gauguin_kali_defconfig
+          for opt in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP PRIORITY_UID_FILTER; do
+            grep -q "^CONFIG_KSU_SUSFS_${opt}=y$" arch/arm64/configs/gauguin_kali_defconfig
+          done
+          grep -Eq "^CONFIG_LOCALVERSION=\"-xiaoxian-SukiSU-${BUILD_DATE}\"$" arch/arm64/configs/gauguin_kali_defconfig
+          echo "=== manage.c ==="
+          grep -q 'static bool is_wlan_ce_irq' kernel/irq/manage.c
+          grep -q 'static void wlan_ce_affinity_mask' kernel/irq/manage.c
+          grep -q 'WLAN_CE_CPU_MAX 8' kernel/irq/manage.c
+          grep -q 'idx < 0 ? 0 : idx' kernel/irq/manage.c
+          grep -q 'for_each_online_cpu(cpu) {' kernel/irq/manage.c
+          echo "=== build.sh (SukiSU-Nova + SUSFS) ==="
+          grep -q 'SukiSU-Nova] builtin branch pinned at' build.sh
+          grep -q 'KSU_PIN=4bec532dd447e2852aa8932afa768255350c103a' build.sh
+          grep -q 'sh /tmp/sukisu_setup.sh "$KSU_PIN"' build.sh
+          grep -q 'pinned commit mismatch' build.sh
+          grep -q 'KERNEL_VERSION(5, 10, 0)' build.sh
+          grep -q 'ksu_access_ok(u64_to_user_ptr(cmd.result_code)' build.sh
+          grep -q 'ksu_strncpy_from_user_nofault(arg,' build.sh
+          grep -q 'preinit/preinit.o preinit/blob.o' build.sh
+          grep -q 'SUSFS_PATCH=fixwifi/susfs_gauguin.patch' build.sh
+          grep -q 'patch -p1 --fuzz=3 --forward < "$SUSFS_PATCH"' build.sh
+          grep -q 'SUSFS_VERSION "v2.4.0"' build.sh
+          grep -q 'susfs-fixup' build.sh
+          grep -q 'Wno-error=incompatible-pointer-types' build.sh
+          grep -q 'drivers/kernelsu failed to compile' build.sh
+          grep -Fq 'make ${args[@]} prepare' build.sh
+          grep -Fq 'make ${args[@]} init/' build.sh
+          grep -Fq 'make ${args[@]} security/selinux/' build.sh
+          grep -q 'drivers/kernelsu/; then' build.sh
+          grep -q 'fs/stat.c' build.sh
+          if grep -q 'susfs_set_current_proc_no_su(void) {}' build.sh; then
+            echo '::error::v1.5.12 no-op stub injection still present, will collide with v2.4.0 definitions'
+            exit 1
+          fi
+          grep -q 'patch -p1 < fixwifi/manual_hooks.patch' build.sh
+          grep -q 'fixwifi/manual_hooks.patch missing from kernel tree' build.sh
+          grep -q 'patch -p1 --fuzz=3 < fixwifi/fix_setresuid_hook.patch' build.sh
+          grep -q 'fixwifi/fix_setresuid_hook.patch missing from kernel tree' build.sh
+          grep -q 'fix_dtb_order.py' build.sh
+          grep -q 'python3 fixwifi/fix_dtb_order.py AnyKernel3/dtb' build.sh
+          echo "=== manual-hook patch retained (required for SUSFS=y driver probing) ==="
+          if grep -q 'KernelSU-Next/next/kernel/setup.sh' build.sh; then
+            echo '::error::old KernelSU-Next setup.sh still active'
+            exit 1
+          fi
+          echo "=== all pre-flight checks passed ==="
+
+      - name: 写入固件标识（日期戳）
+        run: |
+          set -e
+          AK=AnyKernel3/anykernel.sh
+          test -f "$AK"
+          grep -q '^kernel.string=' "$AK"
+          # 卡刷时 recovery/TWRP 顶部显示的固件标识，带编译日期
+          sed -i "s|^kernel.string=.*|kernel.string=xiaoxian gauguin SukiSU-Nova + SUSFS ${BUILD_DATE}|" "$AK"
+          grep -n '^kernel.string=' "$AK"
+
+      - name: 接入 ccache（只重编改动过的文件）
+        run: |
+          set -e
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_MAXSIZE=2G"
+            echo "CCACHE_COMPILERCHECK=mtime"
+            echo "CCACHE_SLOPPINESS=time_macros,include_file_mtime,include_file_ctime,file_stat_matches"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.ccache"
+          # build.sh 用未加引号的 ${args[@]} 展开参数，数组元素里不能有空格，
+          # 所以走无空格包装器 cc-clang，而不是 CC="ccache clang"。
+          sudo tee /usr/local/bin/cc-clang >/dev/null <<'SH'
+          #!/bin/sh
+          exec ccache clang "$@"
+          SH
+          sudo chmod 755 /usr/local/bin/cc-clang
+          test -x /usr/local/bin/cc-clang
+          # 只替换 args 数组里的 CC=clang，其它 clang 调用不动
+          sed -i 's/^\([[:space:]]*\)CC=clang[[:space:]]*$/\1CC=cc-clang/' build.sh
+          if ! grep -q '^[[:space:]]*CC=cc-clang[[:space:]]*$' build.sh; then
+            echo '::error::build.sh 中未找到 CC=clang，ccache 接入失败（build.sh 格式可能变了）'
+            exit 1
+          fi
+          grep -n 'CC=cc-clang' build.sh
+
+      - name: 打包 netmgrd 修复模块
+        run: |
+          set -e
+          # netmgrd 在 /vendor，内核产物刷不到那里，只能靠 KernelSU 模块 bind mount。
+          # 这里把它打成标准模块 zip，并塞进 AnyKernel3/，让 build.sh 的
+          # `zip -r9v ../out/kernel.zip *` 顺带打进内核卡刷包 —— 重刷系统/wipe data 后，
+          # 刷一次内核就能把修复一起带回来，不用再单独记一遍。
+          test -f netmgrd_fix/module.prop
+          test -f netmgrd_fix/netmgrd
+
+          VER=$(grep '^version=' netmgrd_fix/module.prop | cut -d= -f2)
+          test -n "$VER"
+
+          # 二进制完整性：与 baseline.sha256 里记录的一致才继续，防止传输过程损坏
+          EXPECT=$(awk '$1 ~ /^[0-9a-f]{64}$/ && $2=="netmgrd" {print $1}' netmgrd_fix/baseline.sha256)
+          ACTUAL=$(sha256sum netmgrd_fix/netmgrd | awk '{print $1}')
+          if [ "$EXPECT" != "$ACTUAL" ]; then
+            echo "::error::netmgrd_fix/netmgrd 指纹不符（$ACTUAL != $EXPECT），文件可能被损坏"
+            exit 1
+          fi
+          echo "[netmgrd] 二进制校验通过 $ACTUAL"
+
+          # 脚本必须是 LF，否则手机上的 sh 会因 \r 报错
+          for f in post-fs-data.sh uninstall.sh customize.sh; do
+            if grep -q $'\r' "netmgrd_fix/$f"; then
+              echo "::error::netmgrd_fix/$f 含 CRLF 换行，手机无法执行"
+              exit 1
+            fi
+          done
+
+          chmod 755 netmgrd_fix/post-fs-data.sh netmgrd_fix/uninstall.sh netmgrd_fix/customize.sh \
+                    netmgrd_fix/META-INF/com/google/android/update-binary
+          chmod 644 netmgrd_fix/module.prop netmgrd_fix/netmgrd netmgrd_fix/baseline.sha256
+
+          rm -f netmgrd_tagfix.zip
+          ( cd netmgrd_fix && zip -r9 ../netmgrd_tagfix.zip \
+              module.prop post-fs-data.sh uninstall.sh customize.sh netmgrd \
+              baseline.sha256 README.md META-INF >/dev/null )
+
+          # 放进 AnyKernel3/，随内核包一起发出
+          cp -f netmgrd_tagfix.zip AnyKernel3/netmgrd_tagfix.zip
+
+          ls -lh netmgrd_tagfix.zip AnyKernel3/netmgrd_tagfix.zip
+          echo "MODULE_VERSION=${VER}" >> "$GITHUB_ENV"
+
+      - name: 执行build.sh
+        id: build
+        run: |
+          set -e
+          df -h /
+          chmod +x build.sh
+          ./build.sh
+        env:
+          KSU_PACKAGE_NAME: ${{ inputs.manager_package }}
+
+      - name: ccache 统计
+        if: always() && steps.build.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          ccache -s || true
+          du -sh "$HOME/.ccache" 2>/dev/null || true
+
+      - name: 保存 ccache（失败也保存，下次从断点继续）
+        if: always() && steps.build.outcome != 'skipped'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ env.CACHE_VERSION }}-${{ github.run_id }}
+
+      - name: 验证产物
+        run: |
+          set -e
+          ls -lh out/kernel.zip
+          test -s out/kernel.zip
+          SIZE=$(stat -c%s out/kernel.zip)
+          echo "kernel.zip size: $SIZE bytes"
+          if [ "$SIZE" -lt 8000000 ]; then
+            echo "::error::kernel.zip looks too small ($SIZE bytes), packaging probably failed"
+            exit 1
+          fi
+          echo "=== verify SukiSU pinned commit ==="
+          test "$(git -C KernelSU rev-parse HEAD)" = "4bec532dd447e2852aa8932afa768255350c103a"
+          echo "=== verify KSU + SUSFS were compiled in ==="
+          grep -E '^CONFIG_KSU=' out/.config
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y$' out/.config
+          grep -q '^CONFIG_KSU_SUSFS_SUS_PATH=y$' out/.config
+          ls -lh fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h
+          echo "=== verify SUSFS v2.4.0 really compiled ==="
+          grep -q 'SUSFS_VERSION "v2.4.0"' include/linux/susfs.h
+          grep -q '#include <linux/susfs_def.h>' fs/stat.c
+          test -s out/fs/susfs.o
+          ls -lh out/fs/susfs.o
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo '::error::patch rejects left behind:'
+            find . -name '*.rej'
+            exit 1
+          fi
+          echo "=== SUSFS object built and linked, no rejects ==="
+
+      - name: 从 AK3 卡刷包中移除 dtbo.img
+        run: |
+          set -e
+          # 背景：AK3 的 write_boot() 会依次执行 flash_boot / flash_generic dtbo，
+          #       只要包内存在 dtbo.img 就会写进 dtbo 分区（见 tools/ak3-core.sh）。
+          #       编译产出的 dtbo 只有 1 个 overlay，且面板物理尺寸、smart-fps、
+          #       qsync 等参数与原厂 19 个 overlay 不一致，刷入后 MIUI 会把
+          #       通知栏下拉面板画小。把 dtbo.img 从卡刷包里剔除后，
+          #       flash_generic dtbo 找不到文件会整段跳过，原机 dtbo 一个字节不动。
+          # 范围：只改 out/kernel.zip；AnyKernel3/dtbo.img 保留（boot.img 组装不依赖它）。
+          python3 - <<'PY'
+          import os, shutil, subprocess, sys, zipfile
+
+          ZIP = 'out/kernel.zip'
+          TARGET = 'dtbo.img'
+
+          # 1) 优先用 zip -d 原地删除（保留其它条目的压缩方式与时间戳）
+          try:
+              subprocess.run(['zip', '-d', ZIP, TARGET], check=False,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          except FileNotFoundError:
+              print('[dtbo] 未找到 zip 命令，改用 Python 重写')
+
+          # 2) 兜底：若条目仍在（无 zip 命令 / 条目带子目录），重写整个包
+          with zipfile.ZipFile(ZIP) as z:
+              names = z.namelist()
+          if any(os.path.basename(n).lower() == TARGET for n in names):
+              tmp = ZIP + '.tmp'
+              with zipfile.ZipFile(ZIP) as zin, \
+                   zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      if os.path.basename(item.filename).lower() == TARGET:
+                          continue
+                      zout.writestr(item, zin.read(item.filename))
+              shutil.move(tmp, ZIP)
+              print('[dtbo] 已通过重写方式移除')
+
+          # 3) 校验：dtbo 已不存在 + AK3 必需条目完好 + 包体完整
+          with zipfile.ZipFile(ZIP) as z:
+              names = z.namelist()
+              bad = z.testzip()
+          if any(os.path.basename(n).lower() == TARGET for n in names):
+              sys.exit('::error::dtbo.img 仍存在于 AK3 包中')
+          for must in ('anykernel.sh', 'Image', 'dtb',
+                       'META-INF/com/google/android/update-binary'):
+              if must not in names:
+                  sys.exit('::error::AK3 包缺少必需条目: ' + must)
+          if bad is not None:
+              sys.exit('::error::AK3 包损坏，首个坏条目: ' + bad)
+          print('[dtbo] 已移除，AK3 剩余条目 %d 个，包体完整' % len(names))
+          PY
+
+      - name: 校验 netmgrd 模块已随包 + 导出独立模块 zip
+        run: |
+          set -e
+          python3 - <<'PY'
+          import io, sys, zipfile
+
+          NESTED = 'netmgrd_tagfix.zip'
+          with zipfile.ZipFile('out/kernel.zip') as z:
+              names = z.namelist()
+              if NESTED not in names:
+                  sys.exit('::error::AK3 包内未找到 %s（anykernel.sh 的自动安装逻辑会失效）' % NESTED)
+              bad = z.testzip()
+              if bad is not None:
+                  sys.exit('::error::AK3 包损坏，首个坏条目: ' + bad)
+              size = z.getinfo(NESTED).file_size
+              blob = z.read(NESTED)
+
+          with zipfile.ZipFile(io.BytesIO(blob)) as m:
+              mn = set(m.namelist())
+              must = {'module.prop', 'post-fs-data.sh', 'uninstall.sh', 'netmgrd',
+                      'customize.sh', 'META-INF/com/google/android/update-binary',
+                      'META-INF/com/google/android/updater-script'}
+              miss = must - mn
+              if miss:
+                  sys.exit('::error::内嵌模块缺文件: ' + ', '.join(sorted(miss)))
+              mb = m.testzip()
+              if mb is not None:
+                  sys.exit('::error::内嵌模块包损坏: ' + mb)
+              print('[netmgrd] AK3 内已携带模块 %s（%d 字节，%d 个条目，完整）'
+                    % (NESTED, size, len(mn)))
+          PY
+          test -n "$MODULE_VERSION"
+          cp -f netmgrd_tagfix.zip "out/netmgrd_tagfix-${MODULE_VERSION}.zip"
+          ls -lh out/netmgrd_tagfix-*.zip
+
+      - name: 产物加日期戳 + 生成 boot.img
+        run: |
+          set -e
+          test -n "$BUILD_DATE"
+          # 固件文件名：xiaoxian-gauguin-SukiSU-Nova-SUSFS-<日期>.zip
+          NAME="xiaoxian-gauguin-SukiSU-Nova-SUSFS-${BUILD_DATE}"
+          mv -v out/kernel.zip "out/${NAME}.zip"
+
+          # [img] Assemble a fastboot-flashable boot.img from the stock
+          # header/ramdisk template plus this build's Image and dtb.
+          # [img] 从原厂 header/ramdisk 模板 + 本次编译的 Image/dtb 组装 fastboot boot.img。
+          # 组装逻辑已独立为 fixwifi/make_boot_img.py（含 DTB 顺序硬校验）。
+          python3 fixwifi/make_boot_img.py
+          mv -v out/kernel.img "out/${NAME}.img"
+
+          echo "ARTIFACT_NAME=${NAME}" >> "$GITHUB_ENV"
+          echo "final firmware: out/${NAME}.zip + out/${NAME}.img"
+          ls -lh out/*.zip out/*.img
+
+      - name: 上传AnyKernel3刷机包
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            out/*.zip
+            out/*.img
+          if-no-files-found: error
+
+      - name: 创建 GitHub Release（AK3 + IMG）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          test -n "$ARTIFACT_NAME"
+          TAG="v${BUILD_DATE}-r${GITHUB_RUN_NUMBER}"
+          cat > /tmp/release_notes.md <<NOTES_EOF
+          自动编译产物（AK3 卡刷包 + fastboot boot.img）。
+
+          内核：4.19.272-xiaoxian-SukiSU-${BUILD_DATE}
+          方案：SukiSU-Nova builtin(4bec532) + SUSFS v2.4.0 + RCU 放宽 + WLAN-CE 中断分散 CPU0-7 + setresuid hook
+          AK3 卡刷包已剔除 dtbo.img：卡刷只写 boot 分区，不会覆盖原机 dtbo（不会再出现下拉通知栏变小）。
+          netmgrd tagfix 模块已内嵌在 AK3 包中：刷内核时若检测到 KernelSU 会自动装/更新；
+          也可以单独安装 netmgrd_tagfix-${MODULE_VERSION}.zip。
+          刷 boot.img 时请同时刷 vbmeta：fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img
+          NOTES_EOF
+          gh release create "$TAG" \
+            "out/${ARTIFACT_NAME}.zip" "out/${ARTIFACT_NAME}.img" \
+            "out/netmgrd_tagfix-${MODULE_VERSION}.zip" \
+            --target "$GITHUB_SHA" \
+            --title "gauguin SukiSU-Nova + SUSFS ${BUILD_DATE}" \
+            --notes-file /tmp/release_notes.md
+          echo "Release 已创建: $TAG"
