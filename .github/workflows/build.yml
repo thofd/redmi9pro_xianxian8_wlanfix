@@ -42,10 +42,9 @@ name: build kernel (SukiSU-Nova + SUSFS + RCU + WLAN spread CPU0-7)
 # netmgrd 修复模块（netmgrd_fix/）：
 #   netmgr_sm_modem_disconnected_in_inited 对已截断的 tag 指针调 ds_free，触发 scudo SIGABRT，
 #   进而引发重启。netmgrd 在 /vendor 分区，内核产物刷不到，只能靠 KernelSU 模块 bind mount。
-#   本 workflow 会把它打成标准模块 zip 并塞进 AnyKernel3/，随内核包一起发出：
-#     - 刷内核时 anykernel.sh 检测到 /data/adb/ksud 就自动装/更新模块
-#     - 同时作为独立产物 out/netmgrd_tagfix-<ver>.zip 上传，可手动安装
-#   重刷系统 / wipe data 后，只要再刷一次内核，修复就回来了。
+#   本 workflow 把它打成标准模块 zip，作为**独立产物**发布：out/netmgrd_tagfix-<ver>.zip。
+#   注意：不塞进 AnyKernel3/，AK3 卡刷包里不含它，刷内核不会自动装模块 —— 需要你在
+#   KernelSU 管理器里手动安装该 zip（重刷系统 / wipe data 后要重新装一次）。
 #
 # 加速策略（GitHub 托管 runner 每次都是全新虚拟机，真正的"断点续编"只能靠 ccache）：
 #   llvm14/          actions/cache 缓存，命中后跳过 450MB 下载 + 解压
@@ -281,9 +280,7 @@ jobs:
         run: |
           set -e
           # netmgrd 在 /vendor，内核产物刷不到那里，只能靠 KernelSU 模块 bind mount。
-          # 这里把它打成标准模块 zip，并塞进 AnyKernel3/，让 build.sh 的
-          # `zip -r9v ../out/kernel.zip *` 顺带打进内核卡刷包 —— 重刷系统/wipe data 后，
-          # 刷一次内核就能把修复一起带回来，不用再单独记一遍。
+          # 这里把它打成标准模块 zip，**只作为独立产物发布**，不放进 AnyKernel3/。
           test -f netmgrd_fix/module.prop
           test -f netmgrd_fix/netmgrd
 
@@ -316,10 +313,8 @@ jobs:
               module.prop post-fs-data.sh uninstall.sh customize.sh netmgrd \
               baseline.sha256 README.md META-INF >/dev/null )
 
-          # 放进 AnyKernel3/，随内核包一起发出
-          cp -f netmgrd_tagfix.zip AnyKernel3/netmgrd_tagfix.zip
-
-          ls -lh netmgrd_tagfix.zip AnyKernel3/netmgrd_tagfix.zip
+          # 刻意不复制到 AnyKernel3/：卡刷包只更新 boot 分区，模块由用户手动安装。
+          ls -lh netmgrd_tagfix.zip
           echo "MODULE_VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: 执行build.sh
@@ -430,36 +425,39 @@ jobs:
           print('[dtbo] 已移除，AK3 剩余条目 %d 个，包体完整' % len(names))
           PY
 
-      - name: 校验 netmgrd 模块已随包 + 导出独立模块 zip
+      - name: 校验 netmgrd 模块包 + 导出到 out/
         run: |
           set -e
           python3 - <<'PY'
-          import io, sys, zipfile
+          import sys, zipfile
 
-          NESTED = 'netmgrd_tagfix.zip'
-          with zipfile.ZipFile('out/kernel.zip') as z:
-              names = z.namelist()
-              if NESTED not in names:
-                  sys.exit('::error::AK3 包内未找到 %s（anykernel.sh 的自动安装逻辑会失效）' % NESTED)
-              bad = z.testzip()
-              if bad is not None:
-                  sys.exit('::error::AK3 包损坏，首个坏条目: ' + bad)
-              size = z.getinfo(NESTED).file_size
-              blob = z.read(NESTED)
-
-          with zipfile.ZipFile(io.BytesIO(blob)) as m:
-              mn = set(m.namelist())
-              must = {'module.prop', 'post-fs-data.sh', 'uninstall.sh', 'netmgrd',
-                      'customize.sh', 'META-INF/com/google/android/update-binary',
-                      'META-INF/com/google/android/updater-script'}
-              miss = must - mn
+          # 1) 独立模块包自身必须完整（手动安装靠它，坏了就没有补救机会）
+          MUST = {'module.prop', 'post-fs-data.sh', 'uninstall.sh', 'netmgrd',
+                  'customize.sh', 'META-INF/com/google/android/update-binary',
+                  'META-INF/com/google/android/updater-script'}
+          try:
+              m = zipfile.ZipFile('netmgrd_tagfix.zip')
+          except (OSError, zipfile.BadZipFile) as e:
+              sys.exit('::error::netmgrd_tagfix.zip 不可读（打包中断或文件损坏）: %s' % e)
+          with m:
+              names = set(m.namelist())
+              miss = MUST - names
               if miss:
-                  sys.exit('::error::内嵌模块缺文件: ' + ', '.join(sorted(miss)))
-              mb = m.testzip()
-              if mb is not None:
-                  sys.exit('::error::内嵌模块包损坏: ' + mb)
-              print('[netmgrd] AK3 内已携带模块 %s（%d 字节，%d 个条目，完整）'
-                    % (NESTED, size, len(mn)))
+                  sys.exit('::error::模块包缺文件: ' + ', '.join(sorted(miss)))
+              bad = m.testzip()
+              if bad is not None:
+                  sys.exit('::error::模块包损坏，首个坏条目: ' + bad)
+              raw = sum(i.file_size for i in m.infolist())
+          print('[netmgrd] 模块包完整：%d 个条目，解压后 %d 字节' % (len(names), raw))
+
+          # 2) 反向断言：AK3 卡刷包里不允许出现模块（出现即等于又变成自动安装）
+          with zipfile.ZipFile('out/kernel.zip') as z:
+              if 'netmgrd_tagfix.zip' in z.namelist():
+                  sys.exit('::error::AK3 包内仍含 netmgrd_tagfix.zip，与本意不符')
+              zbad = z.testzip()
+              if zbad is not None:
+                  sys.exit('::error::AK3 包损坏，首个坏条目: ' + zbad)
+          print('[netmgrd] AK3 包已确认不含模块（模块改为手动安装）')
           PY
           test -n "$MODULE_VERSION"
           cp -f netmgrd_tagfix.zip "out/netmgrd_tagfix-${MODULE_VERSION}.zip"
@@ -506,8 +504,8 @@ jobs:
           内核：4.19.272-xiaoxian-SukiSU-${BUILD_DATE}
           方案：SukiSU-Nova builtin(4bec532) + SUSFS v2.4.0 + RCU 放宽 + WLAN-CE 中断分散 CPU0-7 + setresuid hook
           AK3 卡刷包已剔除 dtbo.img：卡刷只写 boot 分区，不会覆盖原机 dtbo（不会再出现下拉通知栏变小）。
-          netmgrd tagfix 模块已内嵌在 AK3 包中：刷内核时若检测到 KernelSU 会自动装/更新；
-          也可以单独安装 netmgrd_tagfix-${MODULE_VERSION}.zip。
+          netmgrd tagfix 模块不在 AK3 包内，需手动安装：在 KernelSU 管理器里刷入
+          netmgrd_tagfix-${MODULE_VERSION}.zip，安装后重启生效。
           刷 boot.img 时请同时刷 vbmeta：fastboot --disable-verity --disable-verification flash vbmeta vbmeta.img
           NOTES_EOF
           gh release create "$TAG" \
